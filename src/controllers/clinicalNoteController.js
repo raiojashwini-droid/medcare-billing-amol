@@ -1,4 +1,9 @@
 import { prisma } from '../config/db.js';
+import {
+  isCounselingNoteType,
+  canUserAccessClinicalNote,
+  canUserCreateClinicalNote
+} from '../middleware/authMiddleware.js';
 
 /**
  * Format a DB ClinicalNote record to match frontend expectations
@@ -38,19 +43,65 @@ const formatNote = (n) => {
  */
 export const getNotes = async (req, res) => {
   const { patientId, providerId, status, caseId, type } = req.query;
+  const userRole = req.user?.role;
 
   try {
-    const where = {};
-    if (patientId) where.patientId = patientId;
-    if (providerId) where.providerId = providerId;
-    if (status) where.status = status;
-    if (caseId) where.caseId = caseId;
-    if (type) where.noteType = type;
+    const baseFilters = [];
+    if (patientId) baseFilters.push({ patientId });
+    if (status) baseFilters.push({ status });
+    if (caseId) baseFilters.push({ caseId });
+    if (type) baseFilters.push({ noteType: type });
 
-    // Doctor role is restricted to Pain Management (prov-josmic) and Counseling (prov-counselor)
-    if (req.doctorFilterAllowedOnly) {
-      where.providerId = { in: ['prov-josmic', 'prov-counselor'] };
+    if (userRole === 'Therapist') {
+      if (providerId) {
+        if (providerId === 'prov-davs') {
+          baseFilters.push({ providerId: 'prov-davs' });
+        } else if (providerId === 'prov-counselor') {
+          if (type && !isCounselingNoteType(type)) {
+            return res.status(403).json({
+              error: 'Access Denied: Only authorized Counseling records may be viewed for this provider.',
+              code: 'THERAPIST_CLINICAL_NOTE_FORBIDDEN'
+            });
+          }
+          baseFilters.push({
+            providerId: 'prov-counselor',
+            noteType: { contains: 'COUNSEL' }
+          });
+        } else {
+          return res.status(403).json({
+            error: 'Access Denied: You are not authorized to access notes for this provider.',
+            code: 'THERAPIST_CLINICAL_NOTE_FORBIDDEN'
+          });
+        }
+      } else {
+        baseFilters.push({
+          OR: [
+            { providerId: 'prov-davs' },
+            {
+              providerId: 'prov-counselor',
+              noteType: { contains: 'COUNSEL' }
+            }
+          ]
+        });
+      }
+    } else if (userRole === 'Counselor') {
+      if (providerId && providerId !== 'prov-counselor') {
+        return res.status(403).json({
+          error: 'Access Denied: Legacy Counselor may only access Counseling provider notes.',
+          code: 'COUNSELOR_CLINICAL_NOTE_FORBIDDEN'
+        });
+      }
+      baseFilters.push({ providerId: 'prov-counselor' });
+    } else {
+      if (providerId) baseFilters.push({ providerId });
+
+      // Doctor role is restricted to Pain Management (prov-josmic) and Counseling (prov-counselor)
+      if (req.doctorFilterAllowedOnly) {
+        baseFilters.push({ providerId: { in: ['prov-josmic', 'prov-counselor'] } });
+      }
     }
+
+    const where = baseFilters.length > 0 ? { AND: baseFilters } : {};
 
     const notes = await prisma.clinicalNote.findMany({
       where,
@@ -87,6 +138,13 @@ export const getNoteById = async (req, res) => {
       return res.status(404).json({ error: 'Clinical note not found.' });
     }
 
+    if (!canUserAccessClinicalNote(req.user, note)) {
+      return res.status(403).json({
+        error: 'Access Denied: You are not authorized to view this clinical note.',
+        code: 'CLINICAL_NOTE_FORBIDDEN'
+      });
+    }
+
     return res.status(200).json(formatNote(note));
   } catch (error) {
     console.error('Error fetching note by ID:', error);
@@ -102,6 +160,19 @@ export const createNote = async (req, res) => {
 
   if (!data.patientId) {
     return res.status(400).json({ error: 'patientId is required.' });
+  }
+
+  const requestedNoteType = data.type || data.noteType || 'JOSMIC_PAIN';
+  const defaultProviderForRole = req.user?.role === 'Therapist'
+    ? 'prov-davs'
+    : (req.user?.role === 'Counselor' ? 'prov-counselor' : 'prov-josmic');
+  const requestedProviderId = data.providerId || defaultProviderForRole;
+
+  if (!canUserCreateClinicalNote(req.user, requestedProviderId, requestedNoteType)) {
+    return res.status(403).json({
+      error: 'Access Denied: You are not authorized to create a clinical note for this provider or note type.',
+      code: 'CLINICAL_NOTE_CREATE_FORBIDDEN'
+    });
   }
 
   const generatedId = `note-${Date.now()}`;
@@ -157,7 +228,7 @@ export const createNote = async (req, res) => {
     validCaseId = existingCase ? existingCase.id : 'case-001';
 
     // 3. Resolve provider
-    let providerId = data.providerId || 'prov-josmic';
+    let providerId = requestedProviderId;
     const existingProvider = await prisma.provider.findUnique({
       where: { id: providerId }
     });
@@ -210,6 +281,12 @@ export const createNote = async (req, res) => {
       }
 
       if (existingVisitNote) {
+        if (!canUserAccessClinicalNote(req.user, existingVisitNote)) {
+          return res.status(403).json({
+            error: 'Access Denied: You are not authorized to modify this clinical note.',
+            code: 'CLINICAL_NOTE_FORBIDDEN'
+          });
+        }
         if (existingVisitNote.status === 'SIGNED_LOCKED' && !data.isAddendum) {
           return res.status(403).json({ error: 'This visit clinical note is already electronically signed and locked. It cannot be overwritten.' });
         }
@@ -318,6 +395,13 @@ export const signNote = async (req, res) => {
       return res.status(404).json({ error: 'Clinical note not found.' });
     }
 
+    if (!canUserAccessClinicalNote(req.user, existing)) {
+      return res.status(403).json({
+        error: 'Access Denied: You are not authorized to sign this clinical note.',
+        code: 'CLINICAL_NOTE_FORBIDDEN'
+      });
+    }
+
     const updated = await prisma.clinicalNote.update({
       where: { id },
       data: {
@@ -358,6 +442,13 @@ export const amendNote = async (req, res) => {
 
     if (!existing) {
       return res.status(404).json({ error: 'Clinical note not found.' });
+    }
+
+    if (!canUserAccessClinicalNote(req.user, existing)) {
+      return res.status(403).json({
+        error: 'Access Denied: You are not authorized to amend this clinical note.',
+        code: 'CLINICAL_NOTE_FORBIDDEN'
+      });
     }
 
     const currentAddendums = typeof existing.addendums === 'string' 
@@ -434,9 +525,17 @@ const compileClinicalDocumentation = (inputData) => {
 export const generateAiDraft = async (req, res) => {
   const promptType = req.body.promptType || req.body.noteType || req.body.type;
   const inputData = req.body.inputData || req.body;
+  const requestedProviderId = req.body?.providerId || inputData?.providerId;
 
   if (!promptType) {
     return res.status(400).json({ error: 'promptType is required.' });
+  }
+
+  if (requestedProviderId && !canUserCreateClinicalNote(req.user, requestedProviderId, promptType)) {
+    return res.status(403).json({
+      error: 'Access Denied: You are not authorized to generate AI drafts for this provider.',
+      code: 'CLINICAL_NOTE_CREATE_FORBIDDEN'
+    });
   }
 
   const patientName = inputData?.patientName || 'Patient';
@@ -939,6 +1038,13 @@ export const deleteNote = async (req, res) => {
 
     if (!existing) {
       return res.status(404).json({ error: 'Clinical note not found.' });
+    }
+
+    if (!canUserAccessClinicalNote(req.user, existing)) {
+      return res.status(403).json({
+        error: 'Access Denied: You are not authorized to delete this clinical note.',
+        code: 'CLINICAL_NOTE_FORBIDDEN'
+      });
     }
 
     await prisma.clinicalNote.delete({

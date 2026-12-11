@@ -2,12 +2,13 @@ import express from 'express';
 import { 
   getNotes, getNoteById, createNote, signNote, amendNote, generateAiDraft, deleteNote 
 } from '../controllers/clinicalNoteController.js';
-import { authenticateUser, restrictDoctorAssessments } from '../middleware/authMiddleware.js';
+import { authenticateUser, requireAuthenticatedUser, restrictDoctorAssessments } from '../middleware/authMiddleware.js';
 
 const router = express.Router();
 
-// Apply auth identification and doctor assessment restrictions across clinical notes
+// Require authentication and apply clinical note role restrictions
 router.use(authenticateUser);
+router.use(requireAuthenticatedUser);
 router.use(restrictDoctorAssessments);
 
 router.get('/', getNotes);

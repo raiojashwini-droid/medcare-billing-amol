@@ -183,9 +183,10 @@ model Appointment {
   cptCode            String?   @map("cpt_code") @db.VarChar(255)
   location           String?   @db.VarChar(150)
   createdAt          DateTime  @default(now()) @map("created_at")
-  patient            Patient   @relation(fields: [patientId], references: [id], onDelete: Cascade)
-  case               Case?     @relation(fields: [caseId], references: [id], onDelete: SetNull)
-  provider           Provider  @relation(fields: [providerId], references: [id], onDelete: Cascade)
+  patient            Patient       @relation(fields: [patientId], references: [id], onDelete: Cascade)
+  case               Case?         @relation(fields: [caseId], references: [id], onDelete: SetNull)
+  provider           Provider      @relation(fields: [providerId], references: [id], onDelete: Cascade)
+  serviceLines       ServiceLine[]
 
   @@index([patientId])
   @@map("appointments")
@@ -244,9 +245,11 @@ model Bill {
 }
 
 model ServiceLine {
-  id               String   @id @db.VarChar(50)
-  billId           String   @map("bill_id") @db.VarChar(50)
-  dos              String?  @db.VarChar(20)
+  id                   String       @id @db.VarChar(50)
+  billId               String       @map("bill_id") @db.VarChar(50)
+  appointmentId        String?      @map("appointment_id") @db.VarChar(50)
+  appointmentLineIndex Int?         @map("appointment_line_index")
+  dos                  String?      @db.VarChar(20)
   dateOfService    String?  @map("date_of_service") @db.VarChar(20)
   placeOfService   String   @default("11") @map("place_of_service") @db.VarChar(10)
   cptCode          String   @map("cpt_code") @db.VarChar(10)
@@ -265,11 +268,14 @@ model ServiceLine {
   otherPayment     Decimal  @default(0.00) @map("other_payment") @db.Decimal(10, 2)
   adjustment       Decimal? @default(0.00) @map("adjustment") @db.Decimal(10, 2)
   adjustments      Decimal? @default(0.00) @map("adjustments") @db.Decimal(10, 2)
-  balance          Decimal  @db.Decimal(10, 2)
-  lineBalance      Decimal  @map("line_balance") @db.Decimal(10, 2)
-  bill             Bill     @relation(fields: [billId], references: [id], onDelete: Cascade)
+  balance              Decimal      @db.Decimal(10, 2)
+  lineBalance          Decimal      @map("line_balance") @db.Decimal(10, 2)
+  bill                 Bill         @relation(fields: [billId], references: [id], onDelete: Cascade)
+  appointment          Appointment? @relation(fields: [appointmentId], references: [id], onDelete: SetNull)
 
   @@index([billId])
+  @@index([appointmentId])
+  @@unique([appointmentId, appointmentLineIndex])
   @@map("service_lines")
 }
 
@@ -426,4 +432,4 @@ model Attorney {
   createdAt         DateTime @default(now()) @map("created_at")
 
   @@map("attorneys")
-}
+}

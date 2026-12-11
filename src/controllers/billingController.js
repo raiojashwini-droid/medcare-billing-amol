@@ -1,4 +1,11 @@
 import { prisma } from '../config/db.js';
+import {
+  isBillStatusFinalized,
+  parseNumericFee,
+  resolveProviderReferenceCharge,
+  extractAppointmentServiceLines,
+  evaluateAppointmentBillingEligibility
+} from '../utils/appointmentBillingExtractor.js';
 
 /**
  * Helper to calculate effective totals and aging for a bill statement,
@@ -101,6 +108,8 @@ const formatBill = (b) => {
       placeOfService: l.placeOfService || '11',
       units: l.units || 1,
       charge: Number(l.charge),
+      appointmentId: l.appointmentId || null,
+      appointmentLineIndex: l.appointmentLineIndex ?? null,
       payments: {
         insurance: insPay,
         patient: patPay,
@@ -225,52 +234,56 @@ const formatBill = (b) => {
 /**
  * Re-calculate Bill totals based on its itemized lines
  */
-const recalculateBillTotals = async (billId) => {
-  const lines = await prisma.serviceLine.findMany({
-    where: { billId }
+const recalculateBillTotals = async (billId, dbClient = prisma) => {
+  const billRecord = await dbClient.bill.findUnique({
+    where: { id: billId },
+    include: { serviceLines: true }
   });
+  const lines = billRecord?.serviceLines || [];
 
-  let totalCharges = 0;
-  let totalPayments = 0;
-  let totalAdjustments = 0;
+  let totalChargesCents = 0;
+  let totalPaymentsCents = 0;
+  let totalAdjustmentsCents = 0;
 
   for (const l of lines) {
-    const units = Number(l.units) || 1;
-    const charge = Number(l.charge) || 0;
-    const insPay = Number(l.insurancePayment) || 0;
-    const patPay = Number(l.patientPayment) || 0;
-    const othPay = Number(l.otherPayment) || 0;
-    const adj = Number(l.adjustments) || 0;
+    const units = Math.max(1, parseInt(l.units, 10) || 1);
+    const unitCharge = Number(l.charge) || 0;
+    const lineChargeCents = Math.round(unitCharge * units * 100);
+    const insPayCents = Math.round((Number(l.insurancePayment) || 0) * 100);
+    const patPayCents = Math.round((Number(l.patientPayment) || 0) * 100);
+    const othPayCents = Math.round((Number(l.otherPayment) || 0) * 100);
+    const adjCents = Math.round((Number(l.adjustments) || 0) * 100);
 
-    totalCharges += (charge * units);
-    totalPayments += (insPay + patPay + othPay);
-    totalAdjustments += adj;
+    totalChargesCents += lineChargeCents;
+    totalPaymentsCents += (insPayCents + patPayCents + othPayCents);
+    totalAdjustmentsCents += adjCents;
   }
 
-  const balanceDue = Math.max(0, totalCharges - (totalPayments + totalAdjustments));
+  const balanceDueCents = Math.max(0, totalChargesCents - (totalPaymentsCents + totalAdjustmentsCents));
 
   const totals = {
-    totalCharges: Number(totalCharges.toFixed(2)),
-    totalPayments: Number(totalPayments.toFixed(2)),
-    totalAdjustments: Number(totalAdjustments.toFixed(2)),
-    balanceDue: Number(balanceDue.toFixed(2))
+    totalCharges: Number((totalChargesCents / 100).toFixed(2)),
+    totalPayments: Number((totalPaymentsCents / 100).toFixed(2)),
+    totalAdjustments: Number((totalAdjustmentsCents / 100).toFixed(2)),
+    balanceDue: Number((balanceDueCents / 100).toFixed(2))
   };
 
-  // Keep aging in sync with balance
-  const aging = {
-    current: Number(balanceDue.toFixed(2)),
-    past30: 0,
-    past60: 0,
-    past90: 0
-  };
+  // Preserve age-based aging bucket calculation consistent with getEffectiveBillTotalsAndAging
+  const computed = getEffectiveBillTotalsAndAging({
+    ...billRecord,
+    serviceLines: lines,
+    totals
+  });
 
-  await prisma.bill.update({
+  await dbClient.bill.update({
     where: { id: billId },
     data: {
       totals,
-      aging
+      aging: computed.aging
     }
   });
+
+  return totals;
 };
 
 /**
@@ -378,71 +391,44 @@ export const getFourBillsByCase = async (req, res) => {
       });
     }
 
-    // For prov-josmic (MD Consultation): Reconcile with actual appointments and purge auto-generated dummy template lines (e.g. 97039 Radiofrequency)
+    // Legacy prov-josmic dummy Radiofrequency cleanup ONLY (never auto-import scheduled/checked-in or usr-sa appointments)
     const josmicBillIndex = bills.findIndex(b => b.providerId === 'prov-josmic');
     if (josmicBillIndex !== -1) {
       const jb = bills[josmicBillIndex];
-      const hasDummyRadiofrequency = (jb.serviceLines || []).some(l => 
+      const hasDummyRadiofrequency = (jb.serviceLines || []).some(l =>
         l.cptCode === '97039' && (l.description?.includes('Radiofrequency') || l.description?.includes('TECAR'))
       );
 
-      const mdAppts = await prisma.appointment.findMany({
-        where: {
-          patientId: targetCase.patientId,
-          status: { notIn: ['CANCELLED', 'NO_SHOW'] },
-          OR: [
-            { providerId: 'prov-josmic' },
-            { providerId: 'usr-sa' },
-            { appointmentType: { contains: 'Pain' } },
-            { appointmentType: { contains: 'Consult' } },
-            { reasonForVisit: { contains: 'pain' } }
-          ]
-        },
-        orderBy: { date: 'asc' }
-      });
+      if (hasDummyRadiofrequency) {
+        const mdAppts = await prisma.appointment.findMany({
+          where: {
+            patientId: targetCase.patientId,
+            caseId: targetCase.id,
+            providerId: 'prov-josmic',
+            status: 'COMPLETED'
+          },
+          orderBy: { date: 'asc' }
+        });
 
-      if (hasDummyRadiofrequency || (mdAppts.length > 0 && (!jb.serviceLines || jb.serviceLines.length === 0))) {
         const realLines = [];
         mdAppts.forEach(a => {
-          let parsedLines = null;
-          if (a.reasonForVisit && a.reasonForVisit.includes('<!-- APPT_METADATA:')) {
-            try {
-              const m = a.reasonForVisit.match(/<!--\s*APPT_METADATA:\s*(\{.*?\})\s*-->/);
-              if (m && m[1]) {
-                const parsed = JSON.parse(m[1]);
-                if (parsed.serviceLines && parsed.serviceLines.length > 0) {
-                  parsedLines = parsed.serviceLines;
-                }
-              }
-            } catch (e) {}
-          }
-
-          if (parsedLines) {
-            parsedLines.forEach(pl => {
-              realLines.push({
-                dos: a.date || targetCase.accidentDate || targetCase.initialDate || new Date().toISOString().split('T')[0],
-                cptCode: pl.cptCode || '99204',
-                description: pl.description || 'Comprehensive Initial Pain Management Evaluation & Medical Decision Making',
-                modifier1: pl.modifier1 || '25',
-                modifier2: pl.modifier2 || '',
-                units: Number(pl.units) || 1,
-                charge: Number(pl.charge !== undefined ? pl.charge : 1214.00)
-              });
+          const { lines } = extractAppointmentServiceLines(a, jb.provider);
+          lines.forEach((l, lineIdx) => {
+            realLines.push({
+              appointmentId: a.id,
+              appointmentLineIndex: lineIdx,
+              dos: l.dos,
+              cptCode: l.cptCode,
+              description: l.description,
+              modifier1: l.modifier1,
+              modifier2: l.modifier2,
+              modifier3: l.modifier3,
+              modifier4: l.modifier4,
+              diagPointer: l.diagPointer,
+              units: l.units,
+              charge: l.charge
             });
-          } else {
-            const codes = (a.cptCode || '99204').split(',').map(c => c.trim()).filter(Boolean);
-            codes.forEach(c => {
-              realLines.push({
-                dos: a.date || targetCase.accidentDate || targetCase.initialDate || new Date().toISOString().split('T')[0],
-                cptCode: c,
-                description: c === '99204' ? 'Comprehensive Initial Pain Management Evaluation & Medical Decision Making' : `MD Consultation - ${c}`,
-                modifier1: c === '99204' ? '25' : '',
-                modifier2: '',
-                units: 1,
-                charge: c === '99204' ? 1214.00 : 150.00
-              });
-            });
-          }
+          });
         });
 
         if (realLines.length > 0) {
@@ -457,6 +443,8 @@ export const getFourBillsByCase = async (req, res) => {
                 data: {
                   id: `srv-${jb.id}-${i + 1}`,
                   billId: jb.id,
+                  appointmentId: rl.appointmentId,
+                  appointmentLineIndex: rl.appointmentLineIndex,
                   dos: rl.dos,
                   dateOfService: rl.dos,
                   placeOfService: '11',
@@ -464,6 +452,10 @@ export const getFourBillsByCase = async (req, res) => {
                   description: rl.description,
                   modifier1: rl.modifier1 || null,
                   modifier2: rl.modifier2 || null,
+                  modifier3: rl.modifier3 || null,
+                  modifier4: rl.modifier4 || null,
+                  diagPointer: rl.diagPointer || 'A',
+                  diagnosisPointer: rl.diagPointer || 'A',
                   units: rl.units,
                   charge: rl.charge,
                   insurancePayment: 0,
@@ -652,6 +644,24 @@ const ensureProviderAssignedToCase = async (caseId, providerId) => {
  */
 export const createBill = async (req, res) => {
   const data = req.body;
+
+  // If caller attempts appointment-linked creation via /bills, enforce authenticated appointment import path
+  if (data.appointmentId || data.sourceAppointmentId) {
+    if (!req.user || !req.user.role) {
+      return res.status(401).json({
+        error: 'Authentication required for appointment-based billing.',
+        code: 'AUTH_REQUIRED'
+      });
+    }
+    if (!['Super Admin', 'Billing Staff', 'Counselor'].includes(req.user.role)) {
+      return res.status(403).json({
+        error: 'Access Denied: You are not authorized to bill appointments.',
+        code: 'BILLING_LEDGER_FORBIDDEN'
+      });
+    }
+    req.body.appointmentId = data.appointmentId || data.sourceAppointmentId;
+    return importAppointmentToBill(req, res);
+  }
 
   if (!data.caseId || !data.providerId) {
     return res.status(400).json({ error: 'caseId and providerId are required.' });
@@ -958,15 +968,16 @@ export const postPayment = async (req, res) => {
     const lines = bill.serviceLines || [];
     let currentBillBalanceDue = 0;
     if (lines.length > 0) {
-      let totalCharges = 0;
-      let totalPayments = 0;
-      let totalAdjustments = 0;
+      let totalChargesCents = 0;
+      let totalPaymentsCents = 0;
+      let totalAdjustmentsCents = 0;
       for (const l of lines) {
-        totalCharges += (Number(l.charge) || 0);
-        totalPayments += ((Number(l.insurancePayment) || 0) + (Number(l.patientPayment) || 0) + (Number(l.otherPayment) || 0));
-        totalAdjustments += (Number(l.adjustments) || 0);
+        const units = Math.max(1, parseInt(l.units, 10) || 1);
+        totalChargesCents += Math.round((Number(l.charge) || 0) * units * 100);
+        totalPaymentsCents += Math.round(((Number(l.insurancePayment) || 0) + (Number(l.patientPayment) || 0) + (Number(l.otherPayment) || 0)) * 100);
+        totalAdjustmentsCents += Math.round((Number(l.adjustments) || 0) * 100);
       }
-      currentBillBalanceDue = Math.max(0, totalCharges - (totalPayments + totalAdjustments));
+      currentBillBalanceDue = Math.max(0, (totalChargesCents - (totalPaymentsCents + totalAdjustmentsCents)) / 100);
     } else if (bill.totals) {
       let parsedTotals = {};
       if (typeof bill.totals === 'string') {
@@ -983,13 +994,9 @@ export const postPayment = async (req, res) => {
       });
     }
 
-    let targetLine = (lineIndex !== undefined && lines[lineIndex])
-      ? lines[lineIndex]
-      : lines.find(l => Number(l.lineBalance) > 0) || lines[0];
-
-    if (!targetLine) {
+    if (lines.length === 0) {
       const lineId = `srv-l-${Date.now()}`;
-      targetLine = await prisma.serviceLine.create({
+      await prisma.serviceLine.create({
         data: {
           id: lineId,
           billId: id,
@@ -997,41 +1004,57 @@ export const postPayment = async (req, res) => {
           dateOfService: new Date().toLocaleDateString('en-US'),
           cptCode: '99204',
           description: 'Payment Account Allocation',
-          charge: parseFloat(amount) || 0,
+          units: 1,
+          charge: pmtAmount,
           balance: 0,
           lineBalance: 0,
-          insurancePayment: actualPayerType === 'INSURANCE' ? (parseFloat(amount) || 0) : 0,
-          patientPayment: actualPayerType === 'PATIENT' ? (parseFloat(amount) || 0) : 0,
-          otherPayment: (actualPayerType !== 'INSURANCE' && actualPayerType !== 'PATIENT') ? (parseFloat(amount) || 0) : 0
+          insurancePayment: actualPayerType === 'INSURANCE' ? pmtAmount : 0,
+          patientPayment: actualPayerType === 'PATIENT' ? pmtAmount : 0,
+          otherPayment: (actualPayerType !== 'INSURANCE' && actualPayerType !== 'PATIENT') ? pmtAmount : 0
         }
       });
     } else {
-      let insurancePayment = Number(targetLine.insurancePayment) || 0;
-      let patientPayment = Number(targetLine.patientPayment) || 0;
-      let otherPayment = Number(targetLine.otherPayment) || 0;
+      const primaryIdx = (lineIndex !== undefined && lineIndex !== null && lines[lineIndex]) ? Number(lineIndex) : 0;
+      const orderedLines = [
+        lines[primaryIdx],
+        ...lines.filter((_, idx) => idx !== primaryIdx)
+      ].filter(Boolean);
 
-      if (actualPayerType === 'INSURANCE') {
-        insurancePayment += parseFloat(amount);
-      } else if (actualPayerType === 'PATIENT') {
-        patientPayment += parseFloat(amount);
-      } else {
-        otherPayment += parseFloat(amount);
+      let remainingCents = Math.round(pmtAmount * 100);
+
+      for (const line of orderedLines) {
+        if (remainingCents <= 0) break;
+
+        const units = Math.max(1, parseInt(line.units, 10) || 1);
+        const lineTotalCents = Math.round((Number(line.charge) || 0) * units * 100);
+        let insCents = Math.round((Number(line.insurancePayment) || 0) * 100);
+        let patCents = Math.round((Number(line.patientPayment) || 0) * 100);
+        let othCents = Math.round((Number(line.otherPayment) || 0) * 100);
+        const adjCents = Math.round((Number(line.adjustments) || 0) * 100);
+
+        const lineRemainingCents = Math.max(0, lineTotalCents - (insCents + patCents + othCents + adjCents));
+        if (lineRemainingCents <= 0) continue;
+
+        const applyCents = Math.min(remainingCents, lineRemainingCents);
+        if (actualPayerType === 'INSURANCE') insCents += applyCents;
+        else if (actualPayerType === 'PATIENT') patCents += applyCents;
+        else othCents += applyCents;
+
+        const newLineBalanceCents = Math.max(0, lineTotalCents - (insCents + patCents + othCents + adjCents));
+
+        await prisma.serviceLine.update({
+          where: { id: line.id },
+          data: {
+            insurancePayment: Number((insCents / 100).toFixed(2)),
+            patientPayment: Number((patCents / 100).toFixed(2)),
+            otherPayment: Number((othCents / 100).toFixed(2)),
+            balance: Number((newLineBalanceCents / 100).toFixed(2)),
+            lineBalance: Number((newLineBalanceCents / 100).toFixed(2))
+          }
+        });
+
+        remainingCents -= applyCents;
       }
-
-      const totalLinePay = insurancePayment + patientPayment + otherPayment;
-      const adjustments = Number(targetLine.adjustments) || 0;
-      const lineBalance = Math.max(0, Number(targetLine.charge) - (totalLinePay + adjustments));
-
-      await prisma.serviceLine.update({
-        where: { id: targetLine.id },
-        data: {
-          insurancePayment,
-          patientPayment,
-          otherPayment,
-          balance: lineBalance,
-          lineBalance
-        }
-      });
     }
 
     // Create Transaction Record
@@ -1073,8 +1096,8 @@ export const postAdjustment = async (req, res) => {
   const { lineIndex, amount, reason } = req.body;
 
   const adjAmount = parseFloat(amount);
-  if (isNaN(adjAmount) || adjAmount <= 0) {
-    return res.status(400).json({ error: 'Please enter a valid adjustment amount.' });
+  if (isNaN(adjAmount) || adjAmount === 0) {
+    return res.status(400).json({ error: 'Please enter a valid non-zero adjustment amount.' });
   }
 
   try {
@@ -1087,57 +1110,97 @@ export const postAdjustment = async (req, res) => {
       return res.status(404).json({ error: 'Bill not found.' });
     }
 
-    // Check bill overall remaining balance
-    const parsedTotals = typeof bill.totals === 'string' ? JSON.parse(bill.totals) : (bill.totals || {});
-    const billBalanceDue = parsedTotals.balanceDue !== undefined ? Number(parsedTotals.balanceDue) : 0;
-
-    if (billBalanceDue <= 0) {
-      return res.status(400).json({ error: 'Bill is already fully settled ($0 balance). No further adjustments can be posted.' });
-    }
-
     const lines = bill.serviceLines || [];
-    let targetLine = (lineIndex !== undefined && lines[lineIndex])
-      ? lines[lineIndex]
-      : lines.find(l => Number(l.lineBalance) > 0) || lines[0];
-
-    if (!targetLine) {
+    if (lines.length === 0) {
       return res.status(400).json({ error: 'No active service lines available for adjustment.' });
     }
 
-    const insurancePayment = Number(targetLine.insurancePayment) || 0;
-    const patientPayment = Number(targetLine.patientPayment) || 0;
-    const otherPayment = Number(targetLine.otherPayment) || 0;
-    const currentLineAdj = Number(targetLine.adjustments) || 0;
-    const totalLinePay = insurancePayment + patientPayment + otherPayment;
-    const lineCharge = Number(targetLine.charge) || 0;
-
-    // Remaining balance on the target line
-    const maxLineAdjAllowed = Math.max(0, lineCharge - (totalLinePay + currentLineAdj));
-
-    // Effective maximum allowed adjustment (cannot exceed remaining bill balance OR remaining line balance)
-    const maxAllowed = Math.min(billBalanceDue, maxLineAdjAllowed);
-
-    if (maxAllowed <= 0) {
-      return res.status(400).json({ error: 'Target service line has a $0 balance. No further adjustments can be applied.' });
+    let totalChargesCents = 0;
+    let totalPaymentsCents = 0;
+    let totalAdjustmentsCents = 0;
+    for (const l of lines) {
+      const units = Math.max(1, parseInt(l.units, 10) || 1);
+      totalChargesCents += Math.round((Number(l.charge) || 0) * units * 100);
+      totalPaymentsCents += Math.round(((Number(l.insurancePayment) || 0) + (Number(l.patientPayment) || 0) + (Number(l.otherPayment) || 0)) * 100);
+      totalAdjustmentsCents += Math.round((Number(l.adjustments) || 0) * 100);
     }
+    const billBalanceDueCents = Math.max(0, totalChargesCents - (totalPaymentsCents + totalAdjustmentsCents));
 
-    if (adjAmount > maxAllowed) {
-      return res.status(400).json({
-        error: `Adjustment amount ($${adjAmount.toFixed(2)}) exceeds maximum allowable remaining balance ($${maxAllowed.toFixed(2)}).`
-      });
-    }
+    const primaryIdx = (lineIndex !== undefined && lineIndex !== null && lines[lineIndex]) ? Number(lineIndex) : 0;
+    const orderedLines = [
+      lines[primaryIdx],
+      ...lines.filter((_, idx) => idx !== primaryIdx)
+    ].filter(Boolean);
 
-    const adjustments = currentLineAdj + adjAmount;
-    const lineBalance = Math.max(0, lineCharge - (totalLinePay + adjustments));
+    const adjCents = Math.round(adjAmount * 100);
 
-    await prisma.serviceLine.update({
-      where: { id: targetLine.id },
-      data: {
-        adjustments,
-        balance: lineBalance,
-        lineBalance
+    if (adjCents > 0) {
+      if (billBalanceDueCents <= 0) {
+        return res.status(400).json({ error: 'Bill is already fully settled ($0 balance). No further positive write-offs can be posted.' });
       }
-    });
+      if (adjCents > billBalanceDueCents) {
+        return res.status(400).json({
+          error: `Adjustment amount ($${adjAmount.toFixed(2)}) exceeds maximum allowable remaining balance ($${(billBalanceDueCents / 100).toFixed(2)}).`
+        });
+      }
+
+      let remainingCents = adjCents;
+      for (const line of orderedLines) {
+        if (remainingCents <= 0) break;
+        const units = Math.max(1, parseInt(line.units, 10) || 1);
+        const lineTotalCents = Math.round((Number(line.charge) || 0) * units * 100);
+        const totalPayCents = Math.round(((Number(line.insurancePayment) || 0) + (Number(line.patientPayment) || 0) + (Number(line.otherPayment) || 0)) * 100);
+        const curAdjCents = Math.round((Number(line.adjustments) || 0) * 100);
+        const lineRemainingCents = Math.max(0, lineTotalCents - (totalPayCents + curAdjCents));
+        if (lineRemainingCents <= 0) continue;
+
+        const applyCents = Math.min(remainingCents, lineRemainingCents);
+        const newAdjCents = curAdjCents + applyCents;
+        const newBalCents = Math.max(0, lineTotalCents - (totalPayCents + newAdjCents));
+
+        await prisma.serviceLine.update({
+          where: { id: line.id },
+          data: {
+            adjustments: Number((newAdjCents / 100).toFixed(2)),
+            balance: Number((newBalCents / 100).toFixed(2)),
+            lineBalance: Number((newBalCents / 100).toFixed(2))
+          }
+        });
+        remainingCents -= applyCents;
+      }
+    } else {
+      // Negative adjustment reverses previously posted adjustments without inflating past total charges
+      const reversalNeededCents = Math.abs(adjCents);
+      if (totalAdjustmentsCents <= 0 || reversalNeededCents > totalAdjustmentsCents) {
+        return res.status(400).json({
+          error: `Negative adjustment reversal ($${Math.abs(adjAmount).toFixed(2)}) cannot exceed posted adjustments ($${(totalAdjustmentsCents / 100).toFixed(2)}).`
+        });
+      }
+
+      let remainingReversalCents = reversalNeededCents;
+      for (const line of orderedLines) {
+        if (remainingReversalCents <= 0) break;
+        const units = Math.max(1, parseInt(line.units, 10) || 1);
+        const lineTotalCents = Math.round((Number(line.charge) || 0) * units * 100);
+        const totalPayCents = Math.round(((Number(line.insurancePayment) || 0) + (Number(line.patientPayment) || 0) + (Number(line.otherPayment) || 0)) * 100);
+        const curAdjCents = Math.round((Number(line.adjustments) || 0) * 100);
+        if (curAdjCents <= 0) continue;
+
+        const reverseCents = Math.min(remainingReversalCents, curAdjCents);
+        const newAdjCents = curAdjCents - reverseCents;
+        const newBalCents = Math.max(0, lineTotalCents - (totalPayCents + newAdjCents));
+
+        await prisma.serviceLine.update({
+          where: { id: line.id },
+          data: {
+            adjustments: Number((newAdjCents / 100).toFixed(2)),
+            balance: Number((newBalCents / 100).toFixed(2)),
+            lineBalance: Number((newBalCents / 100).toFixed(2))
+          }
+        });
+        remainingReversalCents -= reverseCents;
+      }
+    }
 
     // Create Transaction Record
     await prisma.transaction.create({
@@ -1145,9 +1208,9 @@ export const postAdjustment = async (req, res) => {
         id: `tx-${Date.now()}`,
         billId: id,
         transactionType: 'ADJUSTMENT',
-        source: 'WRITE_OFF',
-        amount: adjAmount,
-        notes: reason || 'Adjustment write off'
+        source: adjCents > 0 ? 'WRITE_OFF' : 'ADJUSTMENT_REVERSAL',
+        amount: Number(adjAmount.toFixed(2)),
+        notes: reason || (adjCents > 0 ? 'Adjustment write off' : 'Adjustment reversal')
       }
     });
 
@@ -1610,8 +1673,9 @@ export const getPracticeReports = async (req, res) => {
               cpt: line.cptCode
             };
           }
-          sessionMap[type].count += line.units || 1;
-          sessionMap[type].charge += Number(line.charge) || 0;
+          const lineUnits = Math.max(1, parseInt(line.units, 10) || 1);
+          sessionMap[type].count += lineUnits;
+          sessionMap[type].charge += (Number(line.charge) || 0) * lineUnits;
         }
       }
     }
@@ -1697,57 +1761,175 @@ export const getPracticeReports = async (req, res) => {
 export const updateBill = async (req, res) => {
   const { id } = req.params;
   const { totalCharges, lineItems, status } = req.body;
+  const isModifyingBillingData = Array.isArray(lineItems) || totalCharges !== undefined || status !== undefined;
+
+  if (isModifyingBillingData) {
+    const allowedRoles = ['Super Admin', 'Billing Staff', 'Counselor'];
+    if (!req.user || !allowedRoles.includes(req.user.role)) {
+      return res.status(403).json({
+        error: 'Access Denied: You are not authorized to edit provider bill charges or service lines.',
+        code: 'BILLING_LEDGER_FORBIDDEN'
+      });
+    }
+  }
 
   try {
-    const existing = await prisma.bill.findUnique({ where: { id } });
+    const existing = await prisma.bill.findUnique({
+      where: { id },
+      include: { serviceLines: true }
+    });
     if (!existing) {
       return res.status(404).json({ error: 'Bill not found' });
     }
 
-    if ((existing.status === 'FINALIZED' || existing.status === 'FINALISED' || existing.status === 'FINALISED_DEMO') && (Array.isArray(lineItems) || totalCharges !== undefined)) {
-      return res.status(400).json({ error: 'Cannot modify service lines or charges of a finalized bill statement.' });
+    if (isModifyingBillingData && req.user?.role === 'Counselor' && existing.providerId !== 'prov-counselor') {
+      return res.status(403).json({
+        error: 'Access Denied: Counselor role may only modify prov-counselor bill statements.',
+        code: 'BILLING_LEDGER_PROVIDER_FORBIDDEN'
+      });
+    }
+
+    if (isBillStatusFinalized(existing.status) && (Array.isArray(lineItems) || totalCharges !== undefined)) {
+      return res.status(400).json({
+        error: 'Cannot modify service lines or charges of a finalized bill statement.',
+        code: 'BILL_FINALIZED'
+      });
     }
 
     if (Array.isArray(lineItems)) {
-      await prisma.serviceLine.deleteMany({ where: { billId: id } });
-      for (const line of lineItems) {
-        const lineUnits = Number(line.units) || 1;
-        const lineCharge = Number(line.charge) || 0;
-        const lineTotal = lineCharge * lineUnits;
+      const existingById = new Map((existing.serviceLines || []).map(l => [l.id, l]));
 
-        await prisma.serviceLine.create({
-          data: {
-            id: `line-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
-            billId: id,
-            dos: line.dos || line.dateOfService || new Date().toISOString().split('T')[0],
-            cptCode: line.cptCode || '99204',
-            description: line.description || 'Medical Modality Service',
-            units: lineUnits,
-            charge: lineCharge,
-            insurancePayment: Number(line.payments?.insurance) || 0,
-            patientPayment: Number(line.payments?.patient) || 0,
-            otherPayment: Number(line.payments?.other) || 0,
-            adjustments: Number(line.adjustments) || 0,
-            balance: lineTotal,
-            lineBalance: lineTotal
+      await prisma.$transaction(async (tx) => {
+        for (const line of lineItems) {
+          const existingLine = line.id ? existingById.get(line.id) : null;
+          const lineUnits = Math.max(1, parseInt(line.units ?? existingLine?.units, 10) || 1);
+          const lineCharge = Number(line.charge ?? existingLine?.charge ?? 0);
+          if (!Number.isFinite(lineCharge) || lineCharge < 0) {
+            const err = new Error('Charge must be a valid non-negative number.');
+            err.statusCode = 400;
+            err.code = 'INVALID_CHARGE';
+            throw err;
           }
+
+          const lineTotalCents = Math.round(lineCharge * lineUnits * 100);
+          const insPay = Number(line.payments?.insurance ?? existingLine?.insurancePayment ?? 0) || 0;
+          const patPay = Number(line.payments?.patient ?? existingLine?.patientPayment ?? 0) || 0;
+          const othPay = Number(line.payments?.other ?? existingLine?.otherPayment ?? 0) || 0;
+          const adj = Number(line.adjustments ?? existingLine?.adjustments ?? 0) || 0;
+          const appliedCents = Math.round((insPay + patPay + othPay + adj) * 100);
+
+          if (lineTotalCents < appliedCents) {
+            const err = new Error(
+              `Line total ($${(lineTotalCents / 100).toFixed(2)}) cannot be less than applied payments & adjustments ($${(appliedCents / 100).toFixed(2)}).`
+            );
+            err.statusCode = 400;
+            err.code = 'CHARGE_BELOW_APPLIED_CREDITS';
+            throw err;
+          }
+
+          const nextLineBalance = Number(((lineTotalCents - appliedCents) / 100).toFixed(2));
+          const resolvedDos = line.dos || line.dateOfService || existingLine?.dos || existingLine?.dateOfService || new Date().toISOString().split('T')[0];
+          const resolvedDiag = line.diagPointer ?? line.diagnosisPointer ?? existingLine?.diagPointer ?? existingLine?.diagnosisPointer ?? 'A';
+
+          if (existingLine) {
+            // Update in place so appointmentId, appointmentLineIndex, modifiers, and payments/adjustments are preserved
+            await tx.serviceLine.update({
+              where: { id: existingLine.id },
+              data: {
+                dos: resolvedDos,
+                dateOfService: resolvedDos,
+                cptCode: String(line.cptCode ?? existingLine.cptCode).trim().slice(0, 10),
+                description: String(line.description ?? existingLine.description ?? '').trim().slice(0, 150),
+                placeOfService: String(line.placeOfService ?? existingLine.placeOfService ?? '11').trim().slice(0, 10),
+                modifier1: String(line.modifier1 ?? existingLine.modifier1 ?? '').trim().slice(0, 5),
+                modifier2: String(line.modifier2 ?? existingLine.modifier2 ?? '').trim().slice(0, 5),
+                modifier3: String(line.modifier3 ?? existingLine.modifier3 ?? '').trim().slice(0, 5),
+                modifier4: String(line.modifier4 ?? existingLine.modifier4 ?? '').trim().slice(0, 5),
+                diagPointer: String(resolvedDiag).trim().slice(0, 20),
+                diagnosisPointer: String(resolvedDiag).trim().slice(0, 20),
+                units: lineUnits,
+                charge: Number(lineCharge.toFixed(2)),
+                balance: nextLineBalance,
+                lineBalance: nextLineBalance
+              }
+            });
+          } else {
+            await tx.serviceLine.create({
+              data: {
+                id: `line-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+                billId: id,
+                dos: resolvedDos,
+                dateOfService: resolvedDos,
+                cptCode: String(line.cptCode || '99204').trim().slice(0, 10),
+                description: String(line.description || 'Medical Modality Service').trim().slice(0, 150),
+                placeOfService: String(line.placeOfService || '11').trim().slice(0, 10),
+                modifier1: String(line.modifier1 || '').trim().slice(0, 5),
+                modifier2: String(line.modifier2 || '').trim().slice(0, 5),
+                modifier3: String(line.modifier3 || '').trim().slice(0, 5),
+                modifier4: String(line.modifier4 || '').trim().slice(0, 5),
+                diagPointer: String(resolvedDiag).trim().slice(0, 20),
+                diagnosisPointer: String(resolvedDiag).trim().slice(0, 20),
+                units: lineUnits,
+                charge: Number(lineCharge.toFixed(2)),
+                insurancePayment: insPay,
+                patientPayment: patPay,
+                otherPayment: othPay,
+                adjustments: adj,
+                balance: nextLineBalance,
+                lineBalance: nextLineBalance
+              }
+            });
+          }
+        }
+        await recalculateBillTotals(id, tx);
+      });
+    } else if (totalCharges !== undefined) {
+      const targetTotal = Number(totalCharges);
+      if (!Number.isFinite(targetTotal) || targetTotal < 0) {
+        return res.status(400).json({ error: 'Total charges must be a valid non-negative number.', code: 'INVALID_CHARGE' });
+      }
+
+      const existingLines = existing.serviceLines || [];
+      if (existingLines.length > 1) {
+        return res.status(400).json({
+          error: 'Multi-line statements require individual CPT line editing. Aggregate total overwrite is disabled to preserve CPT lines and appointment tracking.',
+          code: 'MULTI_LINE_EDIT_REQUIRED'
         });
       }
-    } else if (totalCharges !== undefined && Number(totalCharges) > 0) {
-      const firstLine = await prisma.serviceLine.findFirst({ where: { billId: id } });
-      if (firstLine) {
+
+      if (existingLines.length === 1) {
+        const onlyLine = existingLines[0];
+        const lineUnits = Math.max(1, parseInt(onlyLine.units, 10) || 1);
+        const appliedCents = Math.round(
+          ((Number(onlyLine.insurancePayment) || 0) +
+            (Number(onlyLine.patientPayment) || 0) +
+            (Number(onlyLine.otherPayment) || 0) +
+            (Number(onlyLine.adjustments) || 0)) * 100
+        );
+        const targetTotalCents = Math.round(targetTotal * 100);
+        if (targetTotalCents < appliedCents) {
+          return res.status(400).json({
+            error: `Updated charge ($${(targetTotalCents / 100).toFixed(2)}) cannot be less than applied payments and adjustments ($${(appliedCents / 100).toFixed(2)}).`,
+            code: 'CHARGE_BELOW_APPLIED_CREDITS'
+          });
+        }
+        const unitCharge = Number((targetTotalCents / 100 / lineUnits).toFixed(2));
+        const recomputedTotalCents = Math.round(unitCharge * lineUnits * 100);
+        const nextLineBalance = Number((Math.max(0, recomputedTotalCents - appliedCents) / 100).toFixed(2));
+
         await prisma.serviceLine.update({
-          where: { id: firstLine.id },
+          where: { id: onlyLine.id },
           data: {
-            charge: Number(totalCharges),
-            balance: Number(totalCharges),
-            lineBalance: Number(totalCharges)
+            charge: unitCharge,
+            balance: nextLineBalance,
+            lineBalance: nextLineBalance
           }
         });
       }
+      await recalculateBillTotals(id);
+    } else {
+      await recalculateBillTotals(id);
     }
-
-    await recalculateBillTotals(id);
 
     if (status || req.body.cmsSignatures !== undefined) {
       const dataToUpdate = {};
@@ -1777,6 +1959,9 @@ export const updateBill = async (req, res) => {
 
     return res.status(200).json(formatBill(updatedBill));
   } catch (error) {
+    if (error.statusCode) {
+      return res.status(error.statusCode).json({ error: error.message, code: error.code });
+    }
     console.error('Error updating bill charges:', error);
     return res.status(500).json({ error: 'Failed to update bill charges.' });
   }
@@ -2302,6 +2487,158 @@ export const deleteBill = async (req, res) => {
 };
 
 /**
+ * PUT /v1/billing/bills/:id/service-lines/:lineId
+ * Edit an individual CPT service line on an open bill while preserving other lines,
+ * appointmentId/appointmentLineIndex, modifiers, DOS, units, payments, and adjustments.
+ */
+export const updateServiceLine = async (req, res) => {
+  const { id, lineId } = req.params;
+  const {
+    dos,
+    dateOfService,
+    cptCode,
+    description,
+    placeOfService,
+    modifier1,
+    modifier2,
+    modifier3,
+    modifier4,
+    diagPointer,
+    diagnosisPointer,
+    units,
+    charge
+  } = req.body;
+
+  try {
+    const updatedBill = await prisma.$transaction(async (tx) => {
+      const bill = await tx.bill.findUnique({ where: { id } });
+      if (!bill) {
+        const err = new Error('Bill statement not found');
+        err.statusCode = 404;
+        err.code = 'BILL_NOT_FOUND';
+        throw err;
+      }
+
+      if (req.user?.role === 'Counselor' && bill.providerId !== 'prov-counselor') {
+        const err = new Error('Access Denied: Counselor role may only modify prov-counselor bill statements.');
+        err.statusCode = 403;
+        err.code = 'BILLING_LEDGER_PROVIDER_FORBIDDEN';
+        throw err;
+      }
+
+      if (isBillStatusFinalized(bill.status)) {
+        const err = new Error('Cannot modify CPT lines on a finalized/locked bill statement.');
+        err.statusCode = 400;
+        err.code = 'BILL_FINALIZED';
+        throw err;
+      }
+
+      const line = await tx.serviceLine.findUnique({ where: { id: lineId } });
+      if (!line || line.billId !== id) {
+        const err = new Error('Service line not found on this bill statement');
+        err.statusCode = 404;
+        err.code = 'SERVICE_LINE_NOT_FOUND';
+        throw err;
+      }
+
+      let nextUnits = Math.max(1, parseInt(line.units, 10) || 1);
+      if (units !== undefined && units !== null && units !== '') {
+        const parsedUnits = parseInt(units, 10);
+        if (!Number.isFinite(parsedUnits) || parsedUnits < 1 || String(units).trim() === '0') {
+          const err = new Error('Units must be an integer greater than or equal to 1.');
+          err.statusCode = 400;
+          err.code = 'INVALID_UNITS';
+          throw err;
+        }
+        nextUnits = parsedUnits;
+      }
+
+      let nextCharge = Number(line.charge) || 0;
+      if (charge !== undefined && charge !== null && charge !== '') {
+        const parsedCharge = typeof charge === 'number' ? charge : parseNumericFee(charge);
+        if (!Number.isFinite(parsedCharge) || parsedCharge < 0 || Number(charge) < 0) {
+          const err = new Error('Unit charge must be a valid non-negative amount.');
+          err.statusCode = 400;
+          err.code = 'INVALID_CHARGE';
+          throw err;
+        }
+        nextCharge = Number(parsedCharge.toFixed(2));
+      }
+
+      const lineTotalCents = Math.round(nextCharge * nextUnits * 100);
+      const appliedCreditsCents = Math.round(
+        ((Number(line.insurancePayment) || 0) +
+          (Number(line.patientPayment) || 0) +
+          (Number(line.otherPayment) || 0) +
+          (Number(line.adjustments) || 0)) * 100
+      );
+
+      if (lineTotalCents < appliedCreditsCents) {
+        const err = new Error(
+          `Edited line total ($${(lineTotalCents / 100).toFixed(2)}) cannot be less than already applied payments and adjustments ($${(appliedCreditsCents / 100).toFixed(2)}).`
+        );
+        err.statusCode = 400;
+        err.code = 'CHARGE_BELOW_APPLIED_CREDITS';
+        throw err;
+      }
+
+      const nextLineBalance = Number((Math.max(0, lineTotalCents - appliedCreditsCents) / 100).toFixed(2));
+      const resolvedDos = (dos !== undefined ? dos : dateOfService !== undefined ? dateOfService : (line.dos || line.dateOfService || '')).toString().trim();
+      const resolvedCpt = cptCode !== undefined ? String(cptCode).trim().slice(0, 10) : line.cptCode;
+      if (!resolvedCpt) {
+        const err = new Error('CPT code cannot be empty.');
+        err.statusCode = 400;
+        err.code = 'INVALID_CPT_CODE';
+        throw err;
+      }
+
+      const resolvedDiag = (diagPointer !== undefined ? diagPointer : diagnosisPointer !== undefined ? diagnosisPointer : (line.diagPointer || line.diagnosisPointer || 'A')).toString().trim().slice(0, 20) || 'A';
+
+      await tx.serviceLine.update({
+        where: { id: lineId },
+        data: {
+          dos: resolvedDos || line.dos,
+          dateOfService: resolvedDos || line.dateOfService || line.dos,
+          cptCode: resolvedCpt,
+          description: description !== undefined ? String(description).trim().slice(0, 150) : line.description,
+          placeOfService: placeOfService !== undefined ? String(placeOfService).trim().slice(0, 10) || '11' : line.placeOfService,
+          modifier1: modifier1 !== undefined ? String(modifier1).trim().slice(0, 5) : (line.modifier1 || ''),
+          modifier2: modifier2 !== undefined ? String(modifier2).trim().slice(0, 5) : (line.modifier2 || ''),
+          modifier3: modifier3 !== undefined ? String(modifier3).trim().slice(0, 5) : (line.modifier3 || ''),
+          modifier4: modifier4 !== undefined ? String(modifier4).trim().slice(0, 5) : (line.modifier4 || ''),
+          diagPointer: resolvedDiag,
+          diagnosisPointer: resolvedDiag,
+          units: nextUnits,
+          charge: nextCharge,
+          balance: nextLineBalance,
+          lineBalance: nextLineBalance
+          // Note: appointmentId, appointmentLineIndex, insurancePayment, patientPayment, otherPayment, adjustments intentionally preserved
+        }
+      });
+
+      await recalculateBillTotals(id, tx);
+
+      return tx.bill.findUnique({
+        where: { id },
+        include: {
+          serviceLines: true,
+          provider: true,
+          case: { include: { patient: true } }
+        }
+      });
+    });
+
+    return res.status(200).json(formatBill(updatedBill));
+  } catch (error) {
+    if (error.statusCode) {
+      return res.status(error.statusCode).json({ error: error.message, code: error.code });
+    }
+    console.error('Error updating service line:', error);
+    return res.status(500).json({ error: 'Failed to update service line' });
+  }
+};
+
+/**
  * DELETE /v1/billing/bills/:id/service-lines/:lineId
  * Delete an itemized CPT service line from an editable/draft bill and recalculate totals
  */
@@ -2606,5 +2943,577 @@ export const deletePerformedService = async (req, res) => {
   } catch (error) {
     console.error('Error deleting performed service:', error);
     return res.status(500).json({ error: 'Failed to delete service record.' });
+  }
+};
+
+/**
+ * GET /v1/billing/case-appointments?caseId=...&providerId=...
+ * Retrieve appointments for a clinical case & strictly classify billing eligibility.
+ */
+export const getCaseAppointmentsForBilling = async (req, res) => {
+  const { caseId, providerId } = req.query;
+
+  if (!caseId) {
+    return res.status(400).json({ error: 'caseId query parameter is required.' });
+  }
+
+  const effectiveProviderId = req.user?.role === 'Counselor' ? 'prov-counselor' : (providerId || null);
+
+  try {
+    const targetCase = await prisma.case.findFirst({
+      where: {
+        OR: [{ id: caseId }, { caseId }]
+      },
+      include: { patient: true }
+    });
+
+    if (!targetCase) {
+      return res.status(404).json({ error: `Clinical case '${caseId}' not found.` });
+    }
+
+    const [appointments, caseBills, allProviders, cptCodes, modalities] = await Promise.all([
+      prisma.appointment.findMany({
+        where: { caseId: targetCase.id },
+        include: {
+          patient: { select: { id: true, firstName: true, lastName: true } },
+          provider: { select: { id: true, name: true, defaultPlaceOfService: true, availableServices: true, providerServices: true } }
+        },
+        orderBy: [{ date: 'desc' }, { startTime: 'asc' }]
+      }),
+      prisma.bill.findMany({
+        where: { caseId: targetCase.id },
+        include: { serviceLines: true, provider: true }
+      }),
+      prisma.provider.findMany(),
+      prisma.cptCode.findMany().catch(() => []),
+      prisma.serviceModality.findMany().catch(() => [])
+    ]);
+
+    const cptCodeMap = {};
+    cptCodes.forEach(c => {
+      if (c.code) cptCodeMap[String(c.code).trim()] = c;
+    });
+
+    const providerMap = {};
+    allProviders.forEach(p => { providerMap[p.id] = p; });
+
+    const existingCaseServiceLines = [];
+    caseBills.forEach(b => {
+      (b.serviceLines || []).forEach(l => {
+        existingCaseServiceLines.push({
+          ...l,
+          billId: b.id,
+          statementNumber: b.statementNumber
+        });
+      });
+    });
+
+    const aptIds = appointments.map(a => a.id);
+    const linkedLinesOutsideCase = aptIds.length > 0
+      ? await prisma.serviceLine.findMany({
+          where: { appointmentId: { in: aptIds } },
+          include: { bill: { select: { id: true, statementNumber: true } } }
+        })
+      : [];
+
+    const allKnownBilledLines = [
+      ...existingCaseServiceLines,
+      ...linkedLinesOutsideCase.map(l => ({
+        ...l,
+        billId: l.billId,
+        statementNumber: l.bill?.statementNumber || null
+      }))
+    ];
+
+    const formattedAppointments = appointments
+      .filter(a => !(req.user?.role === 'Counselor' && a.providerId !== 'prov-counselor'))
+      .map(a => {
+        const aptProvider = providerMap[a.providerId] || a.provider || null;
+        const { lines, totalCharge, cleanReason } = extractAppointmentServiceLines(a, aptProvider, cptCodeMap, modalities);
+        const eligibility = evaluateAppointmentBillingEligibility({
+          appointment: a,
+          targetCase,
+          selectedProviderId: effectiveProviderId || a.providerId,
+          extractedLines: lines,
+          existingCaseServiceLines: allKnownBilledLines
+        });
+
+        return {
+          id: a.id,
+          patientId: a.patientId,
+          patientName: a.patient ? `${a.patient.firstName} ${a.patient.lastName}`.trim() : '',
+          caseId: a.caseId,
+          providerId: a.providerId,
+          providerName: aptProvider?.name || a.providerId,
+          date: a.date,
+          startTime: a.startTime,
+          endTime: a.endTime,
+          status: a.status,
+          appointmentType: a.appointmentType || '',
+          cptCode: a.cptCode || '',
+          cleanReason,
+          serviceLines: eligibility.enrichedLines || lines,
+          calculatedTotalCharge: eligibility.remainingLinesCount > 0 ? eligibility.remainingTotalCharge : totalCharge,
+          fullAppointmentTotalCharge: totalCharge,
+          ...eligibility
+        };
+      });
+
+    const selectedProvObj = effectiveProviderId ? providerMap[effectiveProviderId] : null;
+    const providerReference = selectedProvObj
+      ? {
+          providerId: selectedProvObj.id,
+          providerName: selectedProvObj.name,
+          ...resolveProviderReferenceCharge(selectedProvObj, modalities)
+        }
+      : null;
+
+    const providerBills = effectiveProviderId
+      ? [...caseBills]
+          .filter(b => b.providerId === effectiveProviderId)
+          .sort((a, b) => new Date(a.createdAt || 0) - new Date(b.createdAt || 0))
+      : [];
+
+    const openProvBill = providerBills.find(b => !isBillStatusFinalized(b.status)) || null;
+    const finalizedProvBills = providerBills.filter(b => isBillStatusFinalized(b.status));
+
+    let existingBillSummary = null;
+    if (openProvBill) {
+      const formattedExisting = formatBill(openProvBill);
+      existingBillSummary = {
+        id: openProvBill.id,
+        statementNumber: openProvBill.statementNumber || '',
+        status: openProvBill.status,
+        isFinalized: false,
+        existingLinesCount: (openProvBill.serviceLines || []).length,
+        existingTotalCharges: Number(formattedExisting?.totals?.totalCharges || 0)
+      };
+    }
+
+    const finalizedStatements = finalizedProvBills.map(b => {
+      const formattedFin = formatBill(b);
+      return {
+        id: b.id,
+        statementNumber: b.statementNumber || '',
+        invoiceNumber: b.invoiceNumber || '',
+        status: b.status,
+        existingLinesCount: (b.serviceLines || []).length,
+        existingTotalCharges: Number(formattedFin?.totals?.totalCharges || 0)
+      };
+    });
+
+    const eligibleCount = formattedAppointments.filter(a => a.isEligible).length;
+    const alreadyBilledCount = formattedAppointments.filter(a => a.isBilled).length;
+    const unmatchedCount = formattedAppointments.filter(a =>
+      a.eligibilityCode === 'PROVIDER_MISMATCH' || a.eligibilityCode === 'UNMATCHED_USR_SA'
+    ).length;
+
+    return res.status(200).json({
+      caseId: targetCase.id,
+      displayCaseId: targetCase.caseId || targetCase.id,
+      patientId: targetCase.patientId,
+      patientName: targetCase.patient ? `${targetCase.patient.firstName} ${targetCase.patient.lastName}`.trim() : '',
+      selectedProviderId: effectiveProviderId,
+      providerReference,
+      existingBill: existingBillSummary,
+      finalizedStatements,
+      finalizedStatementsCount: finalizedStatements.length,
+      nextStatementSequence: providerBills.length + 1,
+      summary: {
+        totalCaseAppointments: formattedAppointments.length,
+        eligibleCount,
+        alreadyBilledCount,
+        unmatchedCount
+      },
+      appointments: formattedAppointments
+    });
+  } catch (error) {
+    console.error('Error loading case appointments for billing:', error);
+    return res.status(500).json({ error: 'Failed to retrieve case appointments for billing.' });
+  }
+};
+
+/**
+ * POST /v1/billing/appointments/import
+ * Import CPT billing lines from one COMPLETED, provider-matched appointment into the Provider Bill Ledger.
+ */
+export const importAppointmentToBill = async (req, res) => {
+  const {
+    caseId,
+    providerId,
+    appointmentId,
+    billId,
+    selectedLineIndices,
+    serviceLines: submittedLines,
+    diagnosisCodes,
+    billToName,
+    billToAddress
+  } = req.body;
+
+  if (!caseId || !providerId || !appointmentId) {
+    return res.status(400).json({
+      error: 'caseId, providerId, and appointmentId are required.',
+      code: 'MISSING_REQUIRED_FIELDS'
+    });
+  }
+
+  if (req.user?.role === 'Counselor' && providerId !== 'prov-counselor') {
+    return res.status(403).json({
+      error: 'Access Denied: Counselor role may only import prov-counselor appointments.',
+      code: 'BILLING_LEDGER_PROVIDER_FORBIDDEN'
+    });
+  }
+
+  try {
+    const [targetCase, targetProvider, appointment, cptCodes, modalities] = await Promise.all([
+      prisma.case.findFirst({
+        where: { OR: [{ id: caseId }, { caseId }] },
+        include: { patient: true }
+      }),
+      prisma.provider.findUnique({ where: { id: providerId } }),
+      prisma.appointment.findUnique({ where: { id: appointmentId } }),
+      prisma.cptCode.findMany().catch(() => []),
+      prisma.serviceModality.findMany().catch(() => [])
+    ]);
+
+    if (!targetCase) {
+      return res.status(404).json({ error: `Clinical case '${caseId}' not found.` });
+    }
+    if (!targetProvider) {
+      return res.status(404).json({ error: `Provider '${providerId}' not found.` });
+    }
+    if (!appointment) {
+      return res.status(404).json({ error: `Appointment '${appointmentId}' not found.` });
+    }
+
+    if (appointment.caseId !== targetCase.id || appointment.patientId !== targetCase.patientId) {
+      return res.status(400).json({
+        error: 'Appointment does not belong to the selected patient and clinical case.',
+        code: 'CASE_MISMATCH'
+      });
+    }
+
+    if (appointment.providerId === 'usr-sa' && providerId !== 'usr-sa') {
+      return res.status(400).json({
+        error: 'Appointment is assigned to administrative ID usr-sa and cannot be imported under another provider.',
+        code: 'UNMATCHED_USR_SA'
+      });
+    }
+
+    if (appointment.providerId !== providerId) {
+      return res.status(400).json({
+        error: `Provider mismatch: Appointment belongs to ${appointment.providerId}, not ${providerId}.`,
+        code: 'PROVIDER_MISMATCH'
+      });
+    }
+
+    if (String(appointment.status || '').trim().toUpperCase() !== 'COMPLETED') {
+      return res.status(400).json({
+        error: `Only COMPLETED appointments can be billed. Current status: ${appointment.status || 'SCHEDULED'}.`,
+        code: 'APPOINTMENT_NOT_COMPLETED'
+      });
+    }
+
+    const cptCodeMap = {};
+    cptCodes.forEach(c => {
+      if (c.code) cptCodeMap[String(c.code).trim()] = c;
+    });
+
+    const extracted = extractAppointmentServiceLines(appointment, targetProvider, cptCodeMap, modalities);
+    if (!extracted.lines || extracted.lines.length === 0) {
+      return res.status(400).json({
+        error: 'Selected appointment has no billable CPT lines.',
+        code: 'NO_CPT_LINES'
+      });
+    }
+
+    // Resolve and strictly validate requested CPT line indices
+    let requestedIndices = [];
+    const hasExplicitIndices = Array.isArray(selectedLineIndices);
+    const hasLineIndexInSubmitted = Array.isArray(submittedLines) &&
+      submittedLines.some(l => l && l.appointmentLineIndex !== undefined && l.appointmentLineIndex !== null);
+
+    if (hasExplicitIndices) {
+      if (selectedLineIndices.length === 0) {
+        return res.status(400).json({
+          error: 'At least one CPT billing line must be selected for import.',
+          code: 'NO_LINES_SELECTED'
+        });
+      }
+      const uniqueIndices = new Set();
+      for (const rawIdx of selectedLineIndices) {
+        const parsedIdx = Number(rawIdx);
+        if (!Number.isInteger(parsedIdx) || parsedIdx < 0 || parsedIdx >= extracted.lines.length) {
+          return res.status(400).json({
+            error: `Invalid CPT line index '${rawIdx}'. Must be between 0 and ${extracted.lines.length - 1}.`,
+            code: 'INVALID_LINE_INDEX'
+          });
+        }
+        uniqueIndices.add(parsedIdx);
+      }
+      requestedIndices = Array.from(uniqueIndices).sort((a, b) => a - b);
+    } else if (Array.isArray(submittedLines)) {
+      if (submittedLines.length === 0) {
+        return res.status(400).json({
+          error: 'At least one CPT billing line must be selected for import.',
+          code: 'NO_LINES_SELECTED'
+        });
+      }
+      if (hasLineIndexInSubmitted) {
+        const uniqueIndices = new Set();
+        for (const sub of submittedLines) {
+          const parsedIdx = Number(sub?.appointmentLineIndex);
+          if (!Number.isInteger(parsedIdx) || parsedIdx < 0 || parsedIdx >= extracted.lines.length) {
+            return res.status(400).json({
+              error: `Invalid CPT line index '${sub?.appointmentLineIndex}'. Must be between 0 and ${extracted.lines.length - 1}.`,
+              code: 'INVALID_LINE_INDEX'
+            });
+          }
+          uniqueIndices.add(parsedIdx);
+        }
+        requestedIndices = Array.from(uniqueIndices).sort((a, b) => a - b);
+      } else {
+        requestedIndices = extracted.lines.map((_, idx) => idx);
+      }
+    } else {
+      requestedIndices = extracted.lines.map((_, idx) => idx);
+    }
+
+    const linesToCreate = requestedIndices.map((idx) => {
+      const baseLine = extracted.lines[idx];
+      let override = null;
+      if (Array.isArray(submittedLines)) {
+        override = submittedLines.find(s => s && Number(s.appointmentLineIndex) === idx) || null;
+        if (!override && !hasExplicitIndices && !hasLineIndexInSubmitted) {
+          override = submittedLines[idx] || null;
+        }
+      }
+
+      const charge = (override && override.charge !== undefined && override.charge !== null && override.charge !== '')
+        ? parseNumericFee(override.charge)
+        : baseLine.charge;
+      const units = (override && override.units !== undefined)
+        ? Math.max(1, parseInt(override.units, 10) || 1)
+        : baseLine.units;
+      const diagPtr = String(override?.diagnosisPointer || override?.diagPointer || baseLine.diagPointer || 'A').trim().slice(0, 20) || 'A';
+
+      return {
+        appointmentId: appointment.id,
+        appointmentLineIndex: idx,
+        dos: appointment.date || baseLine.dos,
+        dateOfService: appointment.date || baseLine.dateOfService,
+        placeOfService: String(override?.placeOfService || baseLine.placeOfService || '11').trim().slice(0, 10) || '11',
+        cptCode: String(override?.cptCode || baseLine.cptCode).trim().slice(0, 10),
+        description: String(override?.description || baseLine.description).trim().slice(0, 150),
+        modifier1: String(override?.modifier1 ?? baseLine.modifier1 ?? '').trim().slice(0, 5),
+        modifier2: String(override?.modifier2 ?? baseLine.modifier2 ?? '').trim().slice(0, 5),
+        modifier3: String(override?.modifier3 ?? baseLine.modifier3 ?? '').trim().slice(0, 5),
+        modifier4: String(override?.modifier4 ?? baseLine.modifier4 ?? '').trim().slice(0, 5),
+        diagPointer: diagPtr,
+        diagnosisPointer: diagPtr,
+        units,
+        charge,
+        balance: Number((charge * units).toFixed(2)),
+        lineBalance: Number((charge * units).toFixed(2)),
+        insurancePayment: 0.00,
+        patientPayment: 0.00,
+        otherPayment: 0.00,
+        adjustments: 0.00
+      };
+    });
+
+    const cleanAptSuffix = appointment.id.replace(/[^a-zA-Z0-9]/g, '').slice(-14);
+
+    const txResult = await prisma.$transaction(async (tx) => {
+      const existingByFk = await tx.serviceLine.findMany({
+        where: { appointmentId: appointment.id },
+        select: { id: true, appointmentLineIndex: true }
+      });
+
+      if (existingByFk.length > 0) {
+        const hasLegacyNullIndex = existingByFk.some(l => l.appointmentLineIndex === null || l.appointmentLineIndex === undefined);
+        const existingIndexSet = new Set(
+          existingByFk
+            .map(l => l.appointmentLineIndex)
+            .filter(idx => idx !== null && idx !== undefined)
+        );
+
+        const conflictingIndex = requestedIndices.find(idx => hasLegacyNullIndex || existingIndexSet.has(idx));
+        if (conflictingIndex !== undefined) {
+          const allLinesAlreadyBilled = hasLegacyNullIndex || existingIndexSet.size >= extracted.lines.length;
+          const dupErr = new Error(
+            allLinesAlreadyBilled
+              ? 'This completed appointment has already been imported into a provider bill.'
+              : `CPT line #${conflictingIndex + 1} (${extracted.lines[conflictingIndex]?.cptCode || ''}) from this appointment has already been billed.`
+          );
+          dupErr.statusCode = 409;
+          dupErr.code = allLinesAlreadyBilled ? 'APPOINTMENT_ALREADY_BILLED' : 'LINE_ALREADY_BILLED';
+          throw dupErr;
+        }
+      }
+
+      if (cleanAptSuffix) {
+        const legacyLine = await tx.serviceLine.findFirst({
+          where: {
+            id: { contains: cleanAptSuffix },
+            bill: { caseId: targetCase.id, providerId }
+          }
+        });
+        if (legacyLine && legacyLine.id.startsWith('sc-')) {
+          const dupErr = new Error('This completed appointment is already billed on an existing statement.');
+          dupErr.statusCode = 409;
+          dupErr.code = 'APPOINTMENT_ALREADY_BILLED';
+          throw dupErr;
+        }
+      }
+
+      const providerKey = providerId.replace('prov-', '');
+      const providerBills = await tx.bill.findMany({
+        where: { caseId: targetCase.id, providerId },
+        orderBy: { createdAt: 'asc' },
+        include: { serviceLines: true }
+      });
+
+      let targetBill = null;
+      if (billId) {
+        targetBill = providerBills.find(b => b.id === billId) || await tx.bill.findUnique({
+          where: { id: billId },
+          include: { serviceLines: true }
+        });
+        if (!targetBill) {
+          const notFoundErr = new Error(`Target bill '${billId}' not found.`);
+          notFoundErr.statusCode = 404;
+          notFoundErr.code = 'BILL_NOT_FOUND';
+          throw notFoundErr;
+        }
+        if (targetBill.caseId !== targetCase.id || targetBill.providerId !== providerId) {
+          const mismatchErr = new Error('Target bill does not belong to the selected case and provider.');
+          mismatchErr.statusCode = 400;
+          mismatchErr.code = 'BILL_CONTEXT_MISMATCH';
+          throw mismatchErr;
+        }
+        if (isBillStatusFinalized(targetBill.status)) {
+          const finErr = new Error('Cannot import appointment CPT lines into a finalized bill statement.');
+          finErr.statusCode = 400;
+          finErr.code = 'BILL_FINALIZED';
+          throw finErr;
+        }
+      } else {
+        // Sequential statement handling: append to open statement if one exists,
+        // or create a new sequential statement when all previous statements are finalized.
+        targetBill = providerBills.find(b => !isBillStatusFinalized(b.status)) || null;
+      }
+
+      const wasCreated = !targetBill;
+
+      if (diagnosisCodes && targetCase.id) {
+        const dxList = typeof diagnosisCodes === 'string'
+          ? diagnosisCodes.split(/[,;\n]+/).map(d => d.trim()).filter(Boolean)
+          : diagnosisCodes;
+        if (Array.isArray(dxList) && dxList.length > 0) {
+          await tx.case.update({
+            where: { id: targetCase.id },
+            data: { diagnosisCodes: dxList }
+          });
+        }
+      }
+
+      if (!targetBill) {
+        const statementSeq = providerBills.length + 1;
+        const baseBillId = `bill-${providerKey}-${targetCase.id}`;
+        let newBillId = statementSeq === 1
+          ? baseBillId.slice(0, 50)
+          : `${baseBillId.slice(0, 44)}-s${statementSeq}`;
+
+        let suffixNum = statementSeq;
+        const existingBillIds = new Set(providerBills.map(b => b.id));
+        while (
+          existingBillIds.has(newBillId) ||
+          (await tx.bill.findUnique({ where: { id: newBillId }, select: { id: true } }))
+        ) {
+          suffixNum += 1;
+          newBillId = `${baseBillId.slice(0, 44)}-s${suffixNum}`;
+        }
+
+        targetBill = await tx.bill.create({
+          data: {
+            id: newBillId,
+            caseId: targetCase.id,
+            providerId,
+            invoiceNumber: statementSeq > 1 ? `INV-${Date.now()}-${statementSeq}` : `INV-${Date.now()}`,
+            statementNumber: `${Math.floor(100000 + Math.random() * 900000)}`,
+            statementDate: new Date().toLocaleDateString('en-US'),
+            billToName: billToName || targetCase.attorneyName || targetCase.lawFirm || 'OJ LAW FIRM & ASSOCIATES',
+            billToAddress: billToAddress || targetCase.attorneyAddress || targetCase.lawFirmAddress || '11711 Bedford St. Suite 01, Houston TX 77031',
+            status: 'ISSUED',
+            totals: { totalCharges: 0, totalPayments: 0, totalAdjustments: 0, balanceDue: 0 },
+            aging: { current: 0, past30: 0, past60: 0, past90: 0 }
+          },
+          include: { serviceLines: true }
+        });
+      }
+
+      const ts = Date.now();
+      for (let i = 0; i < linesToCreate.length; i++) {
+        const line = linesToCreate[i];
+        await tx.serviceLine.create({
+          data: {
+            id: `srv-a-${cleanAptSuffix.slice(-8)}-${line.appointmentLineIndex}-${String(ts).slice(-5)}-${i}`,
+            billId: targetBill.id,
+            ...line
+          }
+        });
+      }
+
+      await recalculateBillTotals(targetBill.id, tx);
+
+      const totalBilledLinesAfter = await tx.serviceLine.count({
+        where: { appointmentId: appointment.id }
+      });
+
+      const refreshed = await tx.bill.findUnique({
+        where: { id: targetBill.id },
+        include: {
+          serviceLines: true,
+          provider: true,
+          case: { include: { patient: true } }
+        }
+      });
+
+      return {
+        refreshed,
+        wasCreated,
+        remainingLineCount: Math.max(0, extracted.lines.length - totalBilledLinesAfter)
+      };
+    });
+
+    await ensureProviderAssignedToCase(targetCase.id, providerId);
+
+    const importedTotalCharge = Number(
+      linesToCreate.reduce((sum, l) => sum + (l.charge * l.units), 0).toFixed(2)
+    );
+
+    return res.status(txResult.wasCreated ? 201 : 200).json({
+      success: true,
+      message: `Imported ${linesToCreate.length} CPT line(s) from completed appointment.`,
+      importedAppointmentId: appointment.id,
+      importedLineIndices: linesToCreate.map(l => l.appointmentLineIndex),
+      importedLineCount: linesToCreate.length,
+      remainingLineCount: txResult.remainingLineCount,
+      importedTotalCharge,
+      bill: formatBill(txResult.refreshed)
+    });
+  } catch (error) {
+    if (error.statusCode) {
+      return res.status(error.statusCode).json({ error: error.message, code: error.code });
+    }
+    if (error.code === 'P2002') {
+      return res.status(409).json({
+        error: 'Duplicate prevention: requested CPT line(s) from this appointment have already been imported into a provider bill.',
+        code: 'APPOINTMENT_ALREADY_BILLED'
+      });
+    }
+    console.error('Error importing appointment to bill:', error);
+    return res.status(500).json({ error: 'Failed to import appointment CPT billing lines.' });
   }
 };

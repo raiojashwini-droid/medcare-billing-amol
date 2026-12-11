@@ -27,20 +27,127 @@ export const authenticateUser = (req, res, next) => {
       const token = authHeader.split(' ')[1];
       const decoded = jwt.verify(token, JWT_SECRET);
       req.user = decoded;
+      req.authMethod = 'jwt';
     } catch (err) {
-      // Token might be invalid or expired
+      // Token might be invalid or expired; do not fall back to client-asserted role headers
+      req.authFailed = true;
     }
   }
 
-  // Fallback to custom role header if passed by client
-  if (!req.user && req.headers['x-user-role']) {
+  // Fallback to custom role header only when no Authorization Bearer token was attempted
+  if (!req.user && !req.authFailed && req.headers['x-user-role']) {
     req.user = {
       role: req.headers['x-user-role'],
       id: req.headers['x-user-id'] || 'demo-user'
     };
+    req.authMethod = 'header';
   }
 
   next();
+};
+
+export const FULL_CLINICAL_ACCESS_ROLES = ['Super Admin', 'Billing Staff', 'Receptionist'];
+
+export const COUNSELING_NOTE_TYPES = [
+  'COUNSELOR_GENERIC',
+  'COUNSELING_INDIVIDUAL_NOTE',
+  'COUNSELOR_PROGRESS_NOTE',
+  'COUNSELING_SESSION_NOTES',
+  'COUNSELING_SESSION_NOTES_PART2'
+];
+
+export const isCounselingNoteType = (noteType = '') => {
+  const normalized = String(noteType || '').trim().toUpperCase();
+  if (!normalized) return false;
+  return COUNSELING_NOTE_TYPES.includes(normalized) || normalized.includes('COUNSEL');
+};
+
+export const canUserAccessClinicalNote = (user, note) => {
+  if (!user || !user.role || !note) return false;
+  if (FULL_CLINICAL_ACCESS_ROLES.includes(user.role)) return true;
+
+  if (user.role === 'Doctor') {
+    if (RESTRICTED_DOCTOR_PROVIDERS.includes(note.providerId)) return false;
+    return ALLOWED_DOCTOR_PROVIDERS.includes(note.providerId);
+  }
+
+  if (user.role === 'Therapist') {
+    if (note.providerId === 'prov-davs') return true;
+    if (note.providerId === 'prov-counselor' && isCounselingNoteType(note.noteType || note.type)) {
+      return true;
+    }
+    return false;
+  }
+
+  if (user.role === 'Counselor') {
+    return note.providerId === 'prov-counselor';
+  }
+
+  return false;
+};
+
+export const canUserCreateClinicalNote = (user, providerId, noteType) => {
+  if (!user || !user.role) return false;
+  if (FULL_CLINICAL_ACCESS_ROLES.includes(user.role)) return true;
+
+  if (user.role === 'Doctor') {
+    if (RESTRICTED_DOCTOR_PROVIDERS.includes(providerId)) return false;
+    return ALLOWED_DOCTOR_PROVIDERS.includes(providerId);
+  }
+
+  if (user.role === 'Therapist') {
+    if (providerId === 'prov-davs') return true;
+    if (providerId === 'prov-counselor' && isCounselingNoteType(noteType)) return true;
+    return false;
+  }
+
+  if (user.role === 'Counselor') {
+    return providerId === 'prov-counselor';
+  }
+
+  return false;
+};
+
+export const requireAuthenticatedUser = (req, res, next) => {
+  if (req.authFailed || !req.user || !req.user.role) {
+    return res.status(401).json({
+      error: 'Authentication required. Please provide a valid session token.',
+      code: 'AUTH_REQUIRED'
+    });
+  }
+  return next();
+};
+
+export const authorizeCounselingVisits = (req, res, next) => {
+  const allowedRoles = ['Super Admin', 'Billing Staff', 'Receptionist', 'Therapist', 'Counselor'];
+  if (!req.user || !allowedRoles.includes(req.user.role)) {
+    return res.status(403).json({
+      error: 'Access Denied: You are not authorized to access counseling visit billing records.',
+      code: 'COUNSELING_VISITS_FORBIDDEN'
+    });
+  }
+  return next();
+};
+
+export const BILLING_LEDGER_ROLES = ['Super Admin', 'Billing Staff', 'Counselor'];
+
+export const authorizeBillingLedger = (req, res, next) => {
+  if (!req.user || !BILLING_LEDGER_ROLES.includes(req.user.role)) {
+    return res.status(403).json({
+      error: 'Access Denied: You are not authorized to access Provider Bill Ledger appointment billing.',
+      code: 'BILLING_LEDGER_FORBIDDEN'
+    });
+  }
+
+  const targetProviderId = req.query.providerId || req.body?.providerId;
+  if (req.user.role === 'Counselor' && targetProviderId && targetProviderId !== 'prov-counselor') {
+    return res.status(403).json({
+      error: 'Access Denied: Counselor role may only bill prov-counselor appointments.',
+      code: 'BILLING_LEDGER_PROVIDER_FORBIDDEN'
+    });
+  }
+
+  return next();
 };
 
 /**
