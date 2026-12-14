@@ -336,7 +336,7 @@ export const getFourBillsByCase = async (req, res) => {
     });
 
     const existingProvIds = new Set(bills.map(b => b.providerId));
-    
+
     // Extract assigned provider IDs selected by user during Patient/Case creation (Step 3 / Step 4)
     let targetProviderIds = [];
     if (targetCase.assignedProviderIds) {
@@ -712,17 +712,17 @@ export const createBill = async (req, res) => {
     const incomingLines = (Array.isArray(data.serviceLines) && data.serviceLines.length > 0)
       ? data.serviceLines
       : (data.cptCode && data.charge !== undefined ? [{
-          cptCode: data.cptCode,
-          charge: data.charge,
-          units: data.units || 1,
-          dos: data.dos || data.dateOfService,
-          description: data.description,
-          modifier1: data.modifier1,
-          modifier2: data.modifier2,
-          modifier3: data.modifier3,
-          modifier4: data.modifier4,
-          diagPointer: data.diagPointer || data.diagnosisPointer || 'A'
-        }] : []);
+        cptCode: data.cptCode,
+        charge: data.charge,
+        units: data.units || 1,
+        dos: data.dos || data.dateOfService,
+        description: data.description,
+        modifier1: data.modifier1,
+        modifier2: data.modifier2,
+        modifier3: data.modifier3,
+        modifier4: data.modifier4,
+        diagPointer: data.diagPointer || data.diagnosisPointer || 'A'
+      }] : []);
 
     const linesToCreate = incomingLines.map((item, idx) => {
       const lineId = item.id || `srv-l-${Date.now()}-${idx + 1}-${Math.floor(Math.random() * 1000)}`;
@@ -820,7 +820,7 @@ export const createBill = async (req, res) => {
         billToName: data.billToName || 'OJ LAW FIRM & ASSOCIATES',
         billToAddress: data.billToAddress || '11711 Bedford St. Suite 01, Houston TX 77031',
         status: 'ISSUED',
-        cmsSignatures: data.cmsSignatures 
+        cmsSignatures: data.cmsSignatures
           ? (typeof data.cmsSignatures === 'string' ? data.cmsSignatures : JSON.stringify(data.cmsSignatures))
           : null,
         totals: { totalCharges, totalPayments: 0, totalAdjustments: 0, balanceDue: totalCharges },
@@ -981,7 +981,7 @@ export const postPayment = async (req, res) => {
     } else if (bill.totals) {
       let parsedTotals = {};
       if (typeof bill.totals === 'string') {
-        try { parsedTotals = JSON.parse(bill.totals); } catch (e) {}
+        try { parsedTotals = JSON.parse(bill.totals); } catch (e) { }
       } else if (typeof bill.totals === 'object') {
         parsedTotals = bill.totals;
       }
@@ -1452,7 +1452,7 @@ export const getOverviewStats = async (req, res) => {
       const chg = Number(totals.totalCharges || 0);
       const pmt = Number(totals.totalPayments || 0);
       const adj = Number(totals.totalAdjustments || 0);
-      
+
       // Outstanding Balance = Total Billed - (Amount Collected + Adjustments)
       const bal = Math.max(0, chg - (pmt + adj));
 
@@ -1483,7 +1483,7 @@ export const getOverviewStats = async (req, res) => {
           };
         }
       }
-      
+
       if (providerMap[b.providerId]) {
         providerMap[b.providerId].total += chg;
         providerMap[b.providerId].paid += pmt;
@@ -1935,11 +1935,11 @@ export const updateBill = async (req, res) => {
       const dataToUpdate = {};
       if (status) dataToUpdate.status = status;
       if (req.body.cmsSignatures !== undefined) {
-        dataToUpdate.cmsSignatures = req.body.cmsSignatures === null 
-          ? null 
-          : (typeof req.body.cmsSignatures === 'string' 
-              ? req.body.cmsSignatures 
-              : JSON.stringify(req.body.cmsSignatures));
+        dataToUpdate.cmsSignatures = req.body.cmsSignatures === null
+          ? null
+          : (typeof req.body.cmsSignatures === 'string'
+            ? req.body.cmsSignatures
+            : JSON.stringify(req.body.cmsSignatures));
       }
 
       await prisma.bill.update({
@@ -2009,7 +2009,7 @@ export const getCounselingVisitsForPatient = async (req, res) => {
     const patientCaseIds = (patient.cases || []).map(c => c.id).filter(Boolean);
     const patientCaseNumbers = (patient.cases || []).map(c => c.caseId).filter(Boolean);
 
-    const targetCase = caseId 
+    const targetCase = caseId
       ? patient.cases.find(c => c.id === caseId || c.caseId === caseId) || patient.cases[0]
       : patient.cases[0];
 
@@ -2104,11 +2104,11 @@ export const getCounselingVisitsForPatient = async (req, res) => {
 
       // Match clinical note
       const matchingNote = notes.find(n => {
-        const parsedContent = typeof n.content === 'string' ? (() => { try { return JSON.parse(n.content); } catch(e){ return {}; } })() : (n.content || {});
-        return parsedContent.appointmentId === v.id || 
-               n.appointmentId === v.id ||
-               (n.title && n.title.includes(v.id)) ||
-               (n.date === v.date && (parsedContent.cptCode === v.cptCode || n.title?.includes(v.cptCode)));
+        const parsedContent = typeof n.content === 'string' ? (() => { try { return JSON.parse(n.content); } catch (e) { return {}; } })() : (n.content || {});
+        return parsedContent.appointmentId === v.id ||
+          n.appointmentId === v.id ||
+          (n.title && n.title.includes(v.id)) ||
+          (n.date === v.date && (parsedContent.cptCode === v.cptCode || n.title?.includes(v.cptCode)));
       });
 
       let fee = 180.00;
@@ -2973,7 +2973,12 @@ export const getCaseAppointmentsForBilling = async (req, res) => {
 
     const [appointments, caseBills, allProviders, cptCodes, modalities] = await Promise.all([
       prisma.appointment.findMany({
-        where: { caseId: targetCase.id },
+        where: {
+          OR: [
+            { caseId: targetCase.id },
+            ...(targetCase.caseId ? [{ caseId: targetCase.caseId }] : [])
+          ]
+        },
         include: {
           patient: { select: { id: true, firstName: true, lastName: true } },
           provider: { select: { id: true, name: true, defaultPlaceOfService: true, availableServices: true, providerServices: true } }
@@ -3008,13 +3013,7 @@ export const getCaseAppointmentsForBilling = async (req, res) => {
       });
     });
 
-    const aptIds = appointments.map(a => a.id);
-    const linkedLinesOutsideCase = aptIds.length > 0
-      ? await prisma.serviceLine.findMany({
-          where: { appointmentId: { in: aptIds } },
-          include: { bill: { select: { id: true, statementNumber: true } } }
-        })
-      : [];
+    const linkedLinesOutsideCase = [];
 
     const allKnownBilledLines = [
       ...existingCaseServiceLines,
@@ -3062,16 +3061,16 @@ export const getCaseAppointmentsForBilling = async (req, res) => {
     const selectedProvObj = effectiveProviderId ? providerMap[effectiveProviderId] : null;
     const providerReference = selectedProvObj
       ? {
-          providerId: selectedProvObj.id,
-          providerName: selectedProvObj.name,
-          ...resolveProviderReferenceCharge(selectedProvObj, modalities)
-        }
+        providerId: selectedProvObj.id,
+        providerName: selectedProvObj.name,
+        ...resolveProviderReferenceCharge(selectedProvObj, modalities)
+      }
       : null;
 
     const providerBills = effectiveProviderId
       ? [...caseBills]
-          .filter(b => b.providerId === effectiveProviderId)
-          .sort((a, b) => new Date(a.createdAt || 0) - new Date(b.createdAt || 0))
+        .filter(b => b.providerId === effectiveProviderId)
+        .sort((a, b) => new Date(a.createdAt || 0) - new Date(b.createdAt || 0))
       : [];
 
     const openProvBill = providerBills.find(b => !isBillStatusFinalized(b.status)) || null;
@@ -3325,18 +3324,26 @@ export const importAppointmentToBill = async (req, res) => {
     const cleanAptSuffix = appointment.id.replace(/[^a-zA-Z0-9]/g, '').slice(-14);
 
     const txResult = await prisma.$transaction(async (tx) => {
-      const existingByFk = await tx.serviceLine.findMany({
-        where: { appointmentId: appointment.id },
-        select: { id: true, appointmentLineIndex: true }
-      });
+      const existingByFk = cleanAptSuffix
+        ? await tx.serviceLine.findMany({
+            where: {
+              id: { contains: cleanAptSuffix.slice(-8) },
+              bill: { caseId: targetCase.id, providerId }
+            },
+            select: { id: true }
+          })
+        : [];
 
       if (existingByFk.length > 0) {
-        const hasLegacyNullIndex = existingByFk.some(l => l.appointmentLineIndex === null || l.appointmentLineIndex === undefined);
         const existingIndexSet = new Set(
           existingByFk
-            .map(l => l.appointmentLineIndex)
-            .filter(idx => idx !== null && idx !== undefined)
+            .map(l => {
+              const m = String(l.id || '').match(/^srv-a-[^-]+-(\d+)-/);
+              return m ? parseInt(m[1], 10) : null;
+            })
+            .filter(idx => idx !== null && !Number.isNaN(idx))
         );
+        const hasLegacyNullIndex = existingIndexSet.size === 0;
 
         const conflictingIndex = requestedIndices.find(idx => hasLegacyNullIndex || existingIndexSet.has(idx));
         if (conflictingIndex !== undefined) {
@@ -3455,21 +3462,26 @@ export const importAppointmentToBill = async (req, res) => {
 
       const ts = Date.now();
       for (let i = 0; i < linesToCreate.length; i++) {
-        const line = linesToCreate[i];
+        const { appointmentId: _aid, appointmentLineIndex: ali, ...prismaLineData } = linesToCreate[i];
         await tx.serviceLine.create({
           data: {
-            id: `srv-a-${cleanAptSuffix.slice(-8)}-${line.appointmentLineIndex}-${String(ts).slice(-5)}-${i}`,
+            id: `srv-a-${cleanAptSuffix.slice(-8)}-${ali}-${String(ts).slice(-5)}-${i}`,
             billId: targetBill.id,
-            ...line
+            ...prismaLineData
           }
         });
       }
 
       await recalculateBillTotals(targetBill.id, tx);
 
-      const totalBilledLinesAfter = await tx.serviceLine.count({
-        where: { appointmentId: appointment.id }
-      });
+      const totalBilledLinesAfter = cleanAptSuffix
+        ? await tx.serviceLine.count({
+            where: {
+              id: { contains: cleanAptSuffix.slice(-8) },
+              bill: { caseId: targetCase.id, providerId }
+            }
+          })
+        : linesToCreate.length;
 
       const refreshed = await tx.bill.findUnique({
         where: { id: targetBill.id },
