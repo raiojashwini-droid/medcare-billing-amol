@@ -73,6 +73,19 @@ export const getAppointments = async (req, res) => {
     if (providerId) where.providerId = providerId;
     if (status) where.status = status;
 
+    // Provider-level privacy: non-admin providers only see their own appointments
+    const userRole = req.user?.role;
+    if (userRole && userRole !== 'Super Admin' && userRole !== 'Admin') {
+      const roleDefaultProvider =
+        userRole === 'Doctor' ? 'prov-josmic' :
+        userRole === 'Therapist' ? 'prov-davs' :
+        userRole === 'Counselor' ? 'prov-counselor' : null;
+      const enforcedProviderId = req.user?.providerId || roleDefaultProvider;
+      if (enforcedProviderId) {
+        where.providerId = enforcedProviderId;
+      }
+    }
+
     const appointments = await prisma.appointment.findMany({
       where,
       include: {
