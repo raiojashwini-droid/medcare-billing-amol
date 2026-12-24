@@ -182,6 +182,7 @@ model Appointment {
   appointmentType    String?   @map("appointment_type") @db.VarChar(100)
   cptCode            String?   @map("cpt_code") @db.VarChar(255)
   location           String?   @db.VarChar(150)
+  clinicalDetails    Json?     @map("clinical_details")
   createdAt          DateTime  @default(now()) @map("created_at")
   patient            Patient       @relation(fields: [patientId], references: [id], onDelete: Cascade)
   case               Case?         @relation(fields: [caseId], references: [id], onDelete: SetNull)

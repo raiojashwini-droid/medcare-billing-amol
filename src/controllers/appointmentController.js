@@ -44,6 +44,7 @@ const formatAppointment = (a) => {
     startTime: a.startTime,
     endTime: a.endTime,
     location: a.location,
+    clinicalDetails: a.clinicalDetails || null,
     status: a.status,
     bookingRef: a.bookingRef,
     bookingChannel: a.bookingChannel,
@@ -285,7 +286,8 @@ export const createAppointment = async (req, res) => {
         reasonForVisit: finalReason,
         appointmentType: data.appointmentType || 'Consultation',
         cptCode: finalCptCode || '99204',
-        location: data.location || 'Suite 774'
+        location: data.location || 'Suite 774',
+        clinicalDetails: data.clinicalDetails || undefined
       },
       include: {
         patient: {
@@ -701,6 +703,7 @@ export const updateAppointment = async (req, res) => {
       updatePayload.reasonForVisit = cleanReason ? `${cleanReason}\n<!-- APPT_METADATA:${meta} -->` : `<!-- APPT_METADATA:${meta} -->`;
     }
     if (updateData.location) updatePayload.location = updateData.location;
+    if (updateData.clinicalDetails !== undefined) updatePayload.clinicalDetails = updateData.clinicalDetails;
     if (updateData.appointmentType) updatePayload.appointmentType = updateData.appointmentType;
     if (updateData.cptCode) {
       updatePayload.cptCode = String(updateData.cptCode);
