@@ -374,8 +374,10 @@ export const getAvailableSlots = async (req, res) => {
     const todayDateStr = `${partMap.year}-${partMap.month}-${partMap.day}`;
     const currentMinutes = parseInt(partMap.hour, 10) * 60 + parseInt(partMap.minute, 10);
 
-    // 1. Check if official US Federal Holiday
-    const holidayCheck = isUSFederalHoliday(date);
+    // 1. Check if official US Federal Holiday (respecting autoBlockHolidays setting)
+    const settingsRow = await prisma.generalSettings.findFirst();
+    const autoBlockHolidays = settingsRow?.data?.autoBlockHolidays !== false;
+    const holidayCheck = autoBlockHolidays ? isUSFederalHoliday(date) : { isHoliday: false };
     if (holidayCheck.isHoliday) {
       return res.status(200).json({
         isClosed: true,
