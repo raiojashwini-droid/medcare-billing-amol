@@ -376,7 +376,7 @@ export const getAvailableSlots = async (req, res) => {
 
     // 1. Check if official US Federal Holiday (respecting autoBlockHolidays setting)
     const settingsRow = await prisma.generalSetting.findFirst();
-    const autoBlockHolidays = settingsRow?.data?.autoBlockHolidays !== false;
+    const autoBlockHolidays = settingsRow?.data?.autoBlockUSHolidays !== false;
     const holidayCheck = autoBlockHolidays ? isUSFederalHoliday(date) : { isHoliday: false };
     if (holidayCheck.isHoliday) {
       return res.status(200).json({
