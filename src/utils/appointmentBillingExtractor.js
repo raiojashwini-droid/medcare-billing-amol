@@ -353,7 +353,19 @@ export const evaluateAppointmentBillingEligibility = ({
     };
   }
 
-  if (selectedProviderId && appointment.providerId !== selectedProviderId && appointment.providerId !== 'usr-sa') {
+  if (appointment.providerId === 'usr-sa' && selectedProviderId !== 'usr-sa') {
+    return {
+      isEligible: false,
+      isBilled: false,
+      isPartiallyBilled: lineSummary.billedLinesCount > 0,
+      billedInfo: null,
+      ...lineSummary,
+      eligibilityCode: 'UNMATCHED_USR_SA',
+      eligibilityReason: 'Booked under administrative ID usr-sa; strict provider match prevents automatic import.'
+    };
+  }
+
+  if (selectedProviderId && appointment.providerId !== selectedProviderId) {
     return {
       isEligible: false,
       isBilled: false,
