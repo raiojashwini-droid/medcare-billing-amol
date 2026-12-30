@@ -3192,14 +3192,7 @@ export const importAppointmentToBill = async (req, res) => {
       });
     }
 
-    if (appointment.providerId === 'usr-sa' && providerId !== 'usr-sa') {
-      return res.status(400).json({
-        error: 'Appointment is assigned to administrative ID usr-sa and cannot be imported under another provider.',
-        code: 'UNMATCHED_USR_SA'
-      });
-    }
-
-    if (appointment.providerId !== providerId) {
+    if (appointment.providerId !== providerId && appointment.providerId !== 'usr-sa') {
       return res.status(400).json({
         error: `Provider mismatch: Appointment belongs to ${appointment.providerId}, not ${providerId}.`,
         code: 'PROVIDER_MISMATCH'
