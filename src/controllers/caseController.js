@@ -1,3 +1,4 @@
+import { mergeClinicalStorage } from '../utils/mergeClinicalStorage.js';
 import { prisma } from '../config/db.js';
 
 /**
@@ -382,6 +383,15 @@ export const updateCase = async (req, res) => {
       }
     }
 
+    let mergedStorage;
+    if (data.clinicalDocStorage !== undefined) {
+      const merged = mergeClinicalStorage(existing.clinicalDocStorage, data.clinicalDocStorage, req.user);
+      if (merged.error) {
+        return res.status(403).json({ error: merged.error, code: 'NOTE_LOCKED' });
+      }
+      mergedStorage = merged.storage;
+    }
+
     if (data.selectedInjuryAreas !== undefined || data.otherInjuryAreaSpecify !== undefined) {
       await prisma.patient.update({
         where: { id: existing.patientId },
@@ -431,7 +441,7 @@ export const updateCase = async (req, res) => {
         ...(data.insuranceAdjusterPhone !== undefined && { insuranceAdjusterPhone: data.insuranceAdjusterPhone }),
         ...(data.liabilityStatus !== undefined && { liabilityStatus: data.liabilityStatus }),
         ...(data.caseNotes !== undefined && { caseNotes: data.caseNotes }),
-        ...(data.clinicalDocStorage !== undefined && { clinicalDocStorage: data.clinicalDocStorage }),
+        ...(data.clinicalDocStorage !== undefined && { clinicalDocStorage: mergedStorage }),
         ...(data.status !== undefined && { status: data.status })
       },
       include: {

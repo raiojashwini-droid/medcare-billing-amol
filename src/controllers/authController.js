@@ -1,8 +1,8 @@
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import { prisma } from '../config/db.js';
+import { JWT_SECRET } from '../config/jwt.js';
 
-const JWT_SECRET = process.env.JWT_SECRET || 'medcare_billing_super_secret_key';
 
 const getProviderIdForUser = (user) => {
   if (!user) return null;
@@ -147,59 +147,13 @@ export const getCurrentUser = async (req, res) => {
  * Update active user profile in MySQL DB
  */
 export const updateProfile = async (req, res) => {
-  const { name, title, email, avatar, role, id } = req.body;
+  const { name, title, email, avatar } = req.body;
 
   try {
-    let targetId = id;
-
-    // Check token if provided
-    const authHeader = req.headers.authorization;
-    if (authHeader && authHeader.startsWith('Bearer ')) {
-      try {
-        const token = authHeader.split(' ')[1];
-        const decoded = jwt.verify(token, JWT_SECRET);
-        targetId = decoded.id;
-      } catch (e) {}
-    }
-
-    // Find target user by ID or email, or default to first super admin / user in DB
-    let user = null;
-    if (targetId) {
-      user = await prisma.user.findFirst({ where: { OR: [{ id: targetId }, { email }] } });
-    }
-    if (!user && email) {
-      user = await prisma.user.findUnique({ where: { email } });
-    }
+    // Users can only update their own profile
+    const user = req.user?.id ? await prisma.user.findUnique({ where: { id: req.user.id } }) : null;
     if (!user) {
-      user = await prisma.user.findFirst();
-    }
-
-    if (!user) {
-      // Create user if database is empty
-      const newUser = await prisma.user.create({
-        data: {
-          id: targetId || `usr-${Date.now()}`,
-          email: email || 'admin@example.test',
-          passwordHash: '$2a$10$wK1n3kO5i7l/xUe0.qL/u.7GZ/Wc6T5/B5uN4Y/hCgHl1yM5XQnC.',
-          name: name || 'Sarah Connor',
-          fullName: name || 'Sarah Connor',
-          role: role || 'Super Admin',
-          title: title || 'System Administrator',
-          avatar: avatar || null,
-          status: 'ACTIVE'
-        }
-      });
-      return res.status(200).json({
-        success: true,
-        user: {
-          id: newUser.id,
-          email: newUser.email,
-          name: newUser.name || newUser.fullName,
-          role: newUser.role,
-          title: newUser.title,
-          avatar: newUser.avatar
-        }
-      });
+      return res.status(401).json({ error: 'Authentication required.' });
     }
 
     // Update MySQL user record

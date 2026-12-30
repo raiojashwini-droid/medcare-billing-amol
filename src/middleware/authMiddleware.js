@@ -1,7 +1,7 @@
 import jwt from 'jsonwebtoken';
 import { prisma } from '../config/db.js';
+import { JWT_SECRET } from '../config/jwt.js';
 
-const JWT_SECRET = process.env.JWT_SECRET || 'medcare_billing_super_secret_key';
 
 export const RESTRICTED_DOCTOR_PROVIDERS = ['prov-anik', 'prov-davs', 'prov-tpi', 'prov-tecar'];
 export const ALLOWED_DOCTOR_PROVIDERS = ['prov-josmic', 'prov-counselor'];
@@ -18,7 +18,7 @@ export const RESTRICTED_DOCTOR_NOTE_TYPES = [
 ];
 
 /**
- * Extract authenticated user info from JWT header or x-user-role header
+ * Extract authenticated user info from the JWT header
  */
 export const authenticateUser = (req, res, next) => {
   const authHeader = req.headers.authorization;
@@ -29,18 +29,9 @@ export const authenticateUser = (req, res, next) => {
       req.user = decoded;
       req.authMethod = 'jwt';
     } catch (err) {
-      // Token might be invalid or expired; do not fall back to client-asserted role headers
+      // Token might be invalid or expired
       req.authFailed = true;
     }
-  }
-
-  // Fallback to custom role header only when no Authorization Bearer token was attempted
-  if (!req.user && !req.authFailed && req.headers['x-user-role']) {
-    req.user = {
-      role: req.headers['x-user-role'],
-      id: req.headers['x-user-id'] || 'demo-user'
-    };
-    req.authMethod = 'header';
   }
 
   next();

@@ -23,6 +23,7 @@ import cptRoutes from './src/routes/cptRoutes.js';
 import modifierRoutes from './src/routes/modifierRoutes.js';
 import holidayRoutes from './src/routes/holidayRoutes.js';
 import { logger } from './src/config/logger.js';
+import { requireLogin } from './src/middleware/requireLogin.js';
 
 // Load environment variables
 dotenv.config();
@@ -66,6 +67,7 @@ app.use((req, res, next) => {
 // ──────────────────────────────────────────────────────────
 // Route Registrations
 // ──────────────────────────────────────────────────────────
+app.use('/v1', requireLogin);
 app.use('/v1/auth', authRoutes);
 app.use('/v1/providers', providerRoutes);
 app.use('/v1/patients', patientRoutes);
